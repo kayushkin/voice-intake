@@ -237,7 +237,12 @@ llm-bridge-server's instances; when the owner cannot be asked the answer is
 
 Read only from the environment: `VOICE_INTAKE_ADDR` (127.0.0.1:8332),
 `VOICE_INTAKE_DATA_DIR`, `VOICE_INTAKE_LLM_BRIDGE_URL`,
-`VOICE_INTAKE_MODEL_STORE_URL`, `VOICE_INTAKE_TRANSCRIBERS` (name:url pairs,
+`VOICE_INTAKE_MODEL_STORE_URL`, `VOICE_INTAKE_PRINCIPAL_STORE_URL`,
+`VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE` (false; true asks principal-store and
+model-store through llm-bridge-server, which holds them once they are absorbed,
+at `VOICE_INTAKE_LLM_BRIDGE_URL`'s `/principals/` and `/models/` with the
+service token, and refuses to start if either store URL is set too),
+`VOICE_INTAKE_TRANSCRIBERS` (name:url pairs,
 each url an inference route such as `http://127.0.0.1:<port>/inference`),
 `VOICE_INTAKE_SPEECH_DETECTION_URL` (speech-server's address; empty: a
 streaming utterance is refused with 503), `VOICE_INTAKE_SESSION_WORKING_DIR` (empty: the

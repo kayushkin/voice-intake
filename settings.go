@@ -30,6 +30,7 @@ const (
 	SettingLLMBridgeServiceToken   = "llm_bridge_service_token"
 	SettingModelStoreURL           = "model_store_url"
 	SettingPrincipalStoreURL       = "principal_store_url"
+	SettingStoresThroughLLMBridge  = "stores_through_llm_bridge"
 	SettingSessionWorkingDirectory = "session_working_directory"
 	SettingRaisedEffort            = "raised_effort"
 	SettingTranscribers            = "transcribers"
@@ -90,6 +91,8 @@ func SettingDefinitions() []servicesettings.Definition {
 			Description: "Where model-store answers: a new addressee_check_model_role is checked against its roles and a new default_model against its models."},
 		{Key: SettingPrincipalStoreURL, EnvironmentVariable: "VOICE_INTAKE_PRINCIPAL_STORE_URL", Kind: wiring, ValueType: text, Default: "http://127.0.0.1:8314",
 			Description: "Where principal-store answers: every X-Principal-Id, and every person whose pool is filled at start, must be an enabled principal there."},
+		{Key: SettingStoresThroughLLMBridge, EnvironmentVariable: "VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE", Kind: wiring, ValueType: msg.ServiceSettingValueTypeBoolean, Default: "false",
+			Description: "True: principal-store and model-store are asked through llm-bridge-server, which holds them once they are absorbed, at llm_bridge_url's /principals/ and /models/ with the service token, and principal_store_url and model_store_url must be left unset. False: each is asked at its own URL with no credential."},
 		{Key: SettingSessionWorkingDirectory, EnvironmentVariable: "VOICE_INTAKE_SESSION_WORKING_DIR", Kind: path, ValueType: text,
 			Description: "The working directory of every voice session. The prompt a voice session reads is the project prompt collection rooted here. Empty leaves the instance's own directory."},
 		{Key: SettingTranscribers, EnvironmentVariable: "VOICE_INTAKE_TRANSCRIBERS", Kind: wiring, ValueType: msg.ServiceSettingValueTypeStringMap,
@@ -136,6 +139,49 @@ func SettingDefinitions() []servicesettings.Definition {
 		{Key: SettingMinimumSegmentMeanSpeechProbability, EnvironmentVariable: "VOICE_INTAKE_MINIMUM_SEGMENT_MEAN_SPEECH_PROBABILITY", Kind: behavior, ValueType: msg.ServiceSettingValueTypeDecimal, Default: "0.8", Editable: true,
 			Description: "A streamed segment whose mean Silero speech probability, over the windows the detector counted as its speech, is below this is kept with no words and its reason, and is neither transcribed nor sent: noise the detector half-heard as speech. Zero: every segment is transcribed."},
 	}
+}
+
+// AbsorbedStoreEndpoints is where principal-store and model-store answer, and
+// the llm-bridge-server service token to send them, empty when they are asked
+// directly. Every path either store is asked for is the same in both places:
+// the bridge serves principal-store's /principals/{id} at
+// /principals/principals/{id} and model-store's /api/roles at
+// /models/api/roles.
+type AbsorbedStoreEndpoints struct {
+	PrincipalStoreURL string
+	ModelStoreURL     string
+	ServiceToken      string
+}
+
+// AbsorbedStoreEndpointsFrom reads stores_through_llm_bridge. With it on, a
+// store URL set as well is an error: it would be ignored, and whoever set it
+// believes it is in force.
+func AbsorbedStoreEndpointsFrom(registry *servicesettings.Registry) (AbsorbedStoreEndpoints, error) {
+	if !registry.Boolean(SettingStoresThroughLLMBridge) {
+		return AbsorbedStoreEndpoints{
+			PrincipalStoreURL: strings.TrimRight(registry.String(SettingPrincipalStoreURL), "/"),
+			ModelStoreURL:     strings.TrimRight(registry.String(SettingModelStoreURL), "/"),
+		}, nil
+	}
+	var setAlongside []string
+	for _, setting := range registry.Describe().Settings {
+		if (setting.Key == SettingPrincipalStoreURL || setting.Key == SettingModelStoreURL) && setting.Source == msg.ServiceSettingSourceEnvironment {
+			setAlongside = append(setAlongside, setting.EnvironmentVariable)
+		}
+	}
+	if len(setAlongside) > 0 {
+		return AbsorbedStoreEndpoints{}, fmt.Errorf("VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE is true and %s is set too, which it would ignore: unset it", strings.Join(setAlongside, " and "))
+	}
+	serviceToken := registry.String(SettingLLMBridgeServiceToken)
+	if serviceToken == "" {
+		return AbsorbedStoreEndpoints{}, fmt.Errorf("VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE is true and LLMBRIDGE_SERVICE_TOKEN is empty, and llm-bridge-server answers its store routes only to a credential")
+	}
+	bridgeURL := strings.TrimRight(registry.String(SettingLLMBridgeURL), "/")
+	return AbsorbedStoreEndpoints{
+		PrincipalStoreURL: bridgeURL + "/principals",
+		ModelStoreURL:     bridgeURL + "/models",
+		ServiceToken:      serviceToken,
+	}, nil
 }
 
 // NewSettingsRegistry reads this service's settings from environment.

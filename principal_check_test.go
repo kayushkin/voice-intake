@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kayushkin/llm-bridge/servicesettings"
 )
 
 // fakePrincipalStore answers GET /principals/{id} like principal-store: 404
@@ -64,7 +66,7 @@ func TestAnUnknownOrDisabledPrincipalIsRefusedAtTheDoor(t *testing.T) {
 func TestAConfirmedPrincipalIsAskedAboutOnceAMinute(t *testing.T) {
 	fake, address := newFakePrincipalStore(t, knownTestPrincipals())
 	now := time.Unix(1_800_000_000, 0)
-	verifier := NewPrincipalStoreVerifier(address, func() time.Time { return now })
+	verifier := NewPrincipalStoreVerifier(address, "", func() time.Time { return now })
 	for range 5 {
 		if err := verifier.VerifyPrincipal(context.Background(), testPrincipal); err != nil {
 			t.Fatal(err)
@@ -91,7 +93,7 @@ func TestAConfirmedPrincipalIsAskedAboutOnceAMinute(t *testing.T) {
 }
 
 func TestPrincipalStoreBeingDownIsAFailureNotARefusal(t *testing.T) {
-	verifier := NewPrincipalStoreVerifier("http://127.0.0.1:1", time.Now)
+	verifier := NewPrincipalStoreVerifier("http://127.0.0.1:1", "", time.Now)
 	err := verifier.VerifyPrincipal(context.Background(), testPrincipal)
 	if err == nil || errors.Is(err, ErrUnknownPrincipal) || errors.Is(err, ErrDisabledPrincipal) {
 		t.Fatalf("err = %v, want a failure to ask", err)
@@ -133,7 +135,7 @@ func TestThePoolFillsNoOneForAnIdPrincipalStoreDoesNotHave(t *testing.T) {
 // door answers 502 and says why, instead of refusing everyone as unknown.
 func TestAWrongRouteNotFoundIsAFailureNotARefusal(t *testing.T) {
 	_, address := newFakePrincipalStore(t, knownTestPrincipals())
-	verifier := NewPrincipalStoreVerifier(address+"/wrong-prefix", time.Now)
+	verifier := NewPrincipalStoreVerifier(address+"/wrong-prefix", "", time.Now)
 	err := verifier.VerifyPrincipal(context.Background(), testPrincipal)
 	if err == nil || errors.Is(err, ErrUnknownPrincipal) || errors.Is(err, ErrDisabledPrincipal) {
 		t.Fatalf("err = %v, want a failure to ask", err)
@@ -141,7 +143,52 @@ func TestAWrongRouteNotFoundIsAFailureNotARefusal(t *testing.T) {
 	if !strings.Contains(err.Error(), "VOICE_INTAKE_PRINCIPAL_STORE_URL") {
 		t.Fatalf("err = %v, want it to name the setting to check", err)
 	}
-	if err := NewPrincipalStoreVerifier(address, time.Now).VerifyPrincipal(context.Background(), "principal_000099"); !errors.Is(err, ErrUnknownPrincipal) {
+	if err := NewPrincipalStoreVerifier(address, "", time.Now).VerifyPrincipal(context.Background(), "principal_000099"); !errors.Is(err, ErrUnknownPrincipal) {
 		t.Fatalf("principal-store's own 404: err = %v, want ErrUnknownPrincipal", err)
+	}
+}
+
+// A fake llm-bridge-server holding principal-store: it answers
+// /principals/principals/{id} only to the service token, as the bridge's
+// operator rule does.
+func TestThroughTheBridgeTheVerifierAsksAtTheBridgePathWithTheServiceToken(t *testing.T) {
+	const serviceToken = "test-service-token"
+	var askedPaths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		askedPaths = append(askedPaths, r.URL.Path)
+		if r.Header.Get("X-LLM-Bridge-Service-Token") != serviceToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		id, found := strings.CutPrefix(r.URL.Path, "/principals/principals/")
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"id": id, "kind": "human", "disabled_at": 0})
+	}))
+	t.Cleanup(server.Close)
+
+	registry, err := NewSettingsRegistry(servicesettings.MapEnvironment(map[string]string{
+		"LLMBRIDGE_SERVICE_TOKEN":                serviceToken,
+		"VOICE_INTAKE_LLM_BRIDGE_URL":            server.URL + "/",
+		"VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE": "true",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoints, err := AbsorbedStoreEndpointsFrom(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if endpoints.ModelStoreURL != server.URL+"/models" {
+		t.Errorf("model-store URL = %q, want %q", endpoints.ModelStoreURL, server.URL+"/models")
+	}
+	verifier := NewPrincipalStoreVerifier(endpoints.PrincipalStoreURL, endpoints.ServiceToken, time.Now)
+	if err := verifier.VerifyPrincipal(context.Background(), testPrincipal); err != nil {
+		t.Fatalf("VerifyPrincipal = %v, want nil", err)
+	}
+	if want := []string{"/principals/principals/" + testPrincipal}; strings.Join(askedPaths, ",") != strings.Join(want, ",") {
+		t.Errorf("asked %v, want %v", askedPaths, want)
 	}
 }

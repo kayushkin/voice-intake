@@ -28,14 +28,17 @@ type PrincipalVerifier interface {
 	VerifyPrincipal(ctx context.Context, principalID string) error
 }
 
-// PrincipalStoreVerifier asks principal-store's GET /principals/{id}. A
+// PrincipalStoreVerifier asks principal-store's GET /principals/{id}, sending
+// llm-bridge-server's service token when it has one, as it does when the
+// bridge holds principal-store. A
 // principal it confirmed is believed for verifiedPrincipalLifetime, so a
 // phone streaming audio every 200 ms does not ask once per chunk; a refusal
 // or a failure to ask is never kept.
 type PrincipalStoreVerifier struct {
-	baseURL    string
-	httpClient *http.Client
-	now        func() time.Time
+	baseURL      string
+	serviceToken string
+	httpClient   *http.Client
+	now          func() time.Time
 
 	mutex      sync.Mutex
 	verifiedAt map[string]time.Time
@@ -43,9 +46,10 @@ type PrincipalStoreVerifier struct {
 
 const verifiedPrincipalLifetime = time.Minute
 
-// NewPrincipalStoreVerifier checks against the principal-store at baseURL.
-func NewPrincipalStoreVerifier(baseURL string, now func() time.Time) *PrincipalStoreVerifier {
-	return &PrincipalStoreVerifier{baseURL: strings.TrimRight(baseURL, "/"), httpClient: &http.Client{Timeout: 5 * time.Second},
+// NewPrincipalStoreVerifier checks against the principal-store at baseURL,
+// sending serviceToken as X-LLM-Bridge-Service-Token unless it is empty.
+func NewPrincipalStoreVerifier(baseURL, serviceToken string, now func() time.Time) *PrincipalStoreVerifier {
+	return &PrincipalStoreVerifier{baseURL: strings.TrimRight(baseURL, "/"), serviceToken: serviceToken, httpClient: &http.Client{Timeout: 5 * time.Second},
 		now: now, verifiedAt: map[string]time.Time{}}
 }
 
@@ -62,6 +66,9 @@ func (verifier *PrincipalStoreVerifier) VerifyPrincipal(ctx context.Context, pri
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, verifier.baseURL+"/principals/"+url.PathEscape(principalID), nil)
 	if err != nil {
 		return err
+	}
+	if verifier.serviceToken != "" {
+		request.Header.Set("X-LLM-Bridge-Service-Token", verifier.serviceToken)
 	}
 	response, err := verifier.httpClient.Do(request)
 	if err != nil {
@@ -82,7 +89,7 @@ func (verifier *PrincipalStoreVerifier) VerifyPrincipal(ctx context.Context, pri
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(body, &refusal) != nil || refusal.Error == "" {
-			return fmt.Errorf("asking principal-store about %q: GET %s answered 404 without principal-store's JSON error, which is the answer for a route that does not exist: check VOICE_INTAKE_PRINCIPAL_STORE_URL (body: %s)",
+			return fmt.Errorf("asking principal-store about %q: GET %s answered 404 without principal-store's JSON error, which is the answer for a route that does not exist: check VOICE_INTAKE_PRINCIPAL_STORE_URL, or VOICE_INTAKE_LLM_BRIDGE_URL when VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE is true (body: %s)",
 				principalID, request.URL, strings.TrimSpace(string(body)))
 		}
 		return fmt.Errorf("%w: %q (%s)", ErrUnknownPrincipal, principalID, refusal.Error)

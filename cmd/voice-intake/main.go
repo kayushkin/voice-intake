@@ -34,12 +34,16 @@ func main() {
 		log.Fatalf("voice-intake: %v", err)
 	}
 
+	absorbedStores, err := voiceintake.AbsorbedStoreEndpointsFrom(registry)
+	if err != nil {
+		log.Fatalf("voice-intake: %v", err)
+	}
 	bridgeURL := registry.String(voiceintake.SettingLLMBridgeURL)
 	serviceToken := registry.String(voiceintake.SettingLLMBridgeServiceToken)
 	bridge := voiceintake.NewHTTPSessionBridge(bridgeURL, serviceToken)
 	addresseeJudge := voiceintake.NewBridgeAddresseeJudge(bridgeURL, serviceToken)
 	settings := func() voiceintake.DispatchSettings { return voiceintake.DispatchSettingsFrom(registry) }
-	principals := voiceintake.NewPrincipalStoreVerifier(registry.String(voiceintake.SettingPrincipalStoreURL), time.Now)
+	principals := voiceintake.NewPrincipalStoreVerifier(absorbedStores.PrincipalStoreURL, absorbedStores.ServiceToken, time.Now)
 	pool := voiceintake.NewSessionPool(store, bridge, settings, principals, time.Now)
 	dispatcher := voiceintake.NewDispatcher(store, bridge, addresseeJudge, pool, settings, time.Now, filepath.Join(dataDirectory, "audio"))
 	transcribers := voiceintake.Transcribers{}
@@ -58,12 +62,12 @@ func main() {
 	server.SetAppReleaseDirectory(filepath.Join(dataDirectory, "app-releases"))
 	server.SetAppReleasePublishToken(registry.String(voiceintake.SettingAppReleasePublishToken))
 
-	modelStoreURL := strings.TrimRight(registry.String(voiceintake.SettingModelStoreURL), "/")
+	modelStoreURL := absorbedStores.ModelStoreURL
 	server.SetSettingValidator(voiceintake.SettingAddresseeCheckModelRole, func(ctx context.Context, role string) error {
 		var answer struct {
 			Roles []string `json:"roles"`
 		}
-		if err := getJSON(ctx, modelStoreURL+"/api/roles", &answer); err != nil {
+		if err := getJSON(ctx, modelStoreURL+"/api/roles", absorbedStores.ServiceToken, &answer); err != nil {
 			return fmt.Errorf("%w: model-store: %v", servicesettings.ErrSettingOwnerUnavailable, err)
 		}
 		for _, known := range answer.Roles {
@@ -77,7 +81,7 @@ func main() {
 		var models []struct {
 			ID string `json:"id"`
 		}
-		if err := getJSON(ctx, modelStoreURL+"/api/models", &models); err != nil {
+		if err := getJSON(ctx, modelStoreURL+"/api/models", absorbedStores.ServiceToken, &models); err != nil {
 			return fmt.Errorf("%w: model-store: %v", servicesettings.ErrSettingOwnerUnavailable, err)
 		}
 		for _, known := range models {
@@ -118,17 +122,21 @@ func main() {
 	}()
 
 	address := registry.String(voiceintake.SettingListenAddress)
-	log.Printf("voice-intake listening on %s, llm-bridge-server at %s", address, bridgeURL)
+	log.Printf("voice-intake listening on %s, llm-bridge-server at %s, principal-store at %s, model-store at %s", address, bridgeURL, absorbedStores.PrincipalStoreURL, absorbedStores.ModelStoreURL)
 	httpServer := &http.Server{Addr: address, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(httpServer.ListenAndServe())
 }
 
-func getJSON(ctx context.Context, url string, into any) error {
+// getJSON sends serviceToken as X-LLM-Bridge-Service-Token unless it is empty.
+func getJSON(ctx context.Context, url, serviceToken string, into any) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
+	}
+	if serviceToken != "" {
+		request.Header.Set("X-LLM-Bridge-Service-Token", serviceToken)
 	}
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {

@@ -30,7 +30,7 @@ func newAppReleaseServer(t *testing.T, publishToken string) *httptest.Server {
 	}
 	t.Cleanup(func() { store.Close() })
 	_, principalStoreAddress := newFakePrincipalStore(t, knownTestPrincipals())
-	server := NewServer(store, nil, nil, registry, nil, NewPrincipalStoreVerifier(principalStoreAddress, time.Now), time.Now)
+	server := NewServer(store, nil, nil, registry, nil, NewPrincipalStoreVerifier(principalStoreAddress, "", time.Now), time.Now)
 	server.SetAppReleaseDirectory(directory + "/app-releases")
 	server.SetAppReleasePublishToken(publishToken)
 	httpServer := httptest.NewServer(server.Handler())

@@ -83,3 +83,42 @@ func TestEveryEnvironmentVariableTheServiceReadsIsDeclared(t *testing.T) {
 		t.Fatalf("the scan read %d files; it is not looking at the service", filesRead)
 	}
 }
+
+func TestByDefaultTheStoresAreAskedDirectlyWithNoCredential(t *testing.T) {
+	registry, err := NewSettingsRegistry(servicesettings.MapEnvironment(map[string]string{"LLMBRIDGE_SERVICE_TOKEN": "x"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoints, err := AbsorbedStoreEndpointsFrom(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := AbsorbedStoreEndpoints{PrincipalStoreURL: "http://127.0.0.1:8314", ModelStoreURL: "http://127.0.0.1:8155"}
+	if endpoints != want {
+		t.Errorf("endpoints = %+v, want %+v", endpoints, want)
+	}
+}
+
+func TestThroughTheBridgeAStoreURLSetAsWellRefusesToStart(t *testing.T) {
+	registry, err := NewSettingsRegistry(servicesettings.MapEnvironment(map[string]string{
+		"LLMBRIDGE_SERVICE_TOKEN":                "x",
+		"VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE": "true",
+		"VOICE_INTAKE_MODEL_STORE_URL":           "http://127.0.0.1:8155",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AbsorbedStoreEndpointsFrom(registry); err == nil || !strings.Contains(err.Error(), "VOICE_INTAKE_MODEL_STORE_URL") {
+		t.Fatalf("AbsorbedStoreEndpointsFrom = %v, want a refusal naming VOICE_INTAKE_MODEL_STORE_URL", err)
+	}
+}
+
+func TestThroughTheBridgeAnEmptyServiceTokenRefusesToStart(t *testing.T) {
+	registry, err := NewSettingsRegistry(servicesettings.MapEnvironment(map[string]string{"VOICE_INTAKE_STORES_THROUGH_LLM_BRIDGE": "true"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AbsorbedStoreEndpointsFrom(registry); err == nil || !strings.Contains(err.Error(), "LLMBRIDGE_SERVICE_TOKEN") {
+		t.Fatalf("AbsorbedStoreEndpointsFrom = %v, want a refusal naming LLMBRIDGE_SERVICE_TOKEN", err)
+	}
+}

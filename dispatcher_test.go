@@ -384,7 +384,7 @@ func newHarnessWithTranscribers(t *testing.T, environment map[string]string, ext
 	judge := &fakeAddresseeJudge{notForAssistant: []string{"they went over it yesterday"}, delay: 30 * time.Millisecond}
 	settings := func() DispatchSettings { return DispatchSettingsFrom(registry) }
 	_, principalStoreAddress := newFakePrincipalStore(t, knownTestPrincipals())
-	principals := NewPrincipalStoreVerifier(principalStoreAddress, time.Now)
+	principals := NewPrincipalStoreVerifier(principalStoreAddress, "", time.Now)
 	pool := NewSessionPool(store, bridge, settings, principals, time.Now)
 	dispatcher := NewDispatcher(store, bridge, judge, pool, settings, time.Now, directory+"/audio")
 	detector := newFakeDetector()
