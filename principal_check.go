@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -67,9 +68,24 @@ func (verifier *PrincipalStoreVerifier) VerifyPrincipal(ctx context.Context, pri
 		return fmt.Errorf("asking principal-store about %q: %w", principalID, err)
 	}
 	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return fmt.Errorf("reading principal-store's answer about %q: %w", principalID, err)
+	}
 	switch {
 	case response.StatusCode == http.StatusNotFound:
-		return fmt.Errorf("%w: %q", ErrUnknownPrincipal, principalID)
+		// principal-store answers a missing principal with its own JSON
+		// {"error": …}. Go's plain "404 page not found" is the answer for a
+		// route that does not exist, so the URL is wrong, and refusing
+		// everyone as unknown would hide that.
+		var refusal struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &refusal) != nil || refusal.Error == "" {
+			return fmt.Errorf("asking principal-store about %q: GET %s answered 404 without principal-store's JSON error, which is the answer for a route that does not exist: check VOICE_INTAKE_PRINCIPAL_STORE_URL (body: %s)",
+				principalID, request.URL, strings.TrimSpace(string(body)))
+		}
+		return fmt.Errorf("%w: %q (%s)", ErrUnknownPrincipal, principalID, refusal.Error)
 	case response.StatusCode != http.StatusOK:
 		return fmt.Errorf("asking principal-store about %q: it answered %s", principalID, response.Status)
 	}
@@ -77,7 +93,7 @@ func (verifier *PrincipalStoreVerifier) VerifyPrincipal(ctx context.Context, pri
 		ID         string `json:"id"`
 		DisabledAt int64  `json:"disabled_at"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&principal); err != nil {
+	if err := json.Unmarshal(body, &principal); err != nil {
 		return fmt.Errorf("reading principal-store's answer about %q: %w", principalID, err)
 	}
 	if principal.ID != principalID {

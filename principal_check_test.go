@@ -13,7 +13,8 @@ import (
 )
 
 // fakePrincipalStore answers GET /principals/{id} like principal-store: 404
-// for an id it does not have, else the principal with its disabled_at.
+// with its JSON error for an id it does not have, Go's plain 404 for any
+// other route, else the principal with its disabled_at.
 type fakePrincipalStore struct {
 	disabledAt map[string]int64
 	asked      atomic.Int64
@@ -25,9 +26,15 @@ func newFakePrincipalStore(t *testing.T, disabledAt map[string]int64) (*fakePrin
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		store.asked.Add(1)
 		id, found := strings.CutPrefix(r.URL.Path, "/principals/")
-		disabled, known := store.disabledAt[id]
-		if r.Method != http.MethodGet || !found || !known {
+		if r.Method != http.MethodGet || !found {
 			http.NotFound(w, r)
+			return
+		}
+		disabled, known := store.disabledAt[id]
+		if !known {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "not found: principal " + id})
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"id": id, "kind": "human", "disabled_at": disabled})
@@ -118,5 +125,23 @@ func TestThePoolFillsNoOneForAnIdPrincipalStoreDoesNotHave(t *testing.T) {
 	}
 	if !filledKnown {
 		t.Fatalf("no pooled session for the known principal either: %+v", created)
+	}
+}
+
+// A 404 that is not principal-store's own (a URL pointed at the wrong
+// service or path gets Go's "404 page not found") is a failure to ask, so the
+// door answers 502 and says why, instead of refusing everyone as unknown.
+func TestAWrongRouteNotFoundIsAFailureNotARefusal(t *testing.T) {
+	_, address := newFakePrincipalStore(t, knownTestPrincipals())
+	verifier := NewPrincipalStoreVerifier(address+"/wrong-prefix", time.Now)
+	err := verifier.VerifyPrincipal(context.Background(), testPrincipal)
+	if err == nil || errors.Is(err, ErrUnknownPrincipal) || errors.Is(err, ErrDisabledPrincipal) {
+		t.Fatalf("err = %v, want a failure to ask", err)
+	}
+	if !strings.Contains(err.Error(), "VOICE_INTAKE_PRINCIPAL_STORE_URL") {
+		t.Fatalf("err = %v, want it to name the setting to check", err)
+	}
+	if err := NewPrincipalStoreVerifier(address, time.Now).VerifyPrincipal(context.Background(), "principal_000099"); !errors.Is(err, ErrUnknownPrincipal) {
+		t.Fatalf("principal-store's own 404: err = %v, want ErrUnknownPrincipal", err)
 	}
 }

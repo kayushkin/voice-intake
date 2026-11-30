@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -151,7 +152,7 @@ func (b *HTTPSessionBridge) do(ctx context.Context, method, path, principalID st
 		return fmt.Errorf("llm-bridge-server %s %s: read answer: %w", method, path, err)
 	}
 	if response.StatusCode/100 != 2 {
-		return bridgeStatusError{status: response.StatusCode,
+		return bridgeStatusError{status: response.StatusCode, body: strings.TrimSpace(string(responseBody)),
 			message: fmt.Sprintf("llm-bridge-server %s %s answered %d: %s", method, path, response.StatusCode, strings.TrimSpace(string(responseBody)))}
 	}
 	if answer != nil {
@@ -187,13 +188,33 @@ type bridgeInstance struct {
 	Enabled     bool   `json:"enabled"`
 }
 
-// bridgeStatusError is a refusal from the bridge, with its status.
+// bridgeStatusError is a refusal from the bridge, with its status and body.
 type bridgeStatusError struct {
 	status  int
+	body    string
 	message string
 }
 
 func (e bridgeStatusError) Error() string { return e.message }
+
+// The bodies llm-bridge-server writes with a 404 when the session or signal
+// is missing or belongs to someone else (http.Error, so plain text). Any other
+// 404, such as Go's "404 page not found" for a route the server does not
+// have, means the bridge URL is wrong, and must stay an error.
+const (
+	bridgeSessionNotFoundBody = "session not found"
+	bridgeSignalNotFoundBody  = "signal not found"
+)
+
+// bridgeAnsweredNotFound is true when err is the bridge's own 404 with one of
+// the given bodies.
+func bridgeAnsweredNotFound(err error, bodies ...string) bool {
+	var statusError bridgeStatusError
+	if !errors.As(err, &statusError) || statusError.status != http.StatusNotFound {
+		return false
+	}
+	return slices.Contains(bodies, statusError.body)
+}
 
 func bridgeStatusOf(err error) int {
 	var statusError bridgeStatusError
@@ -476,10 +497,11 @@ func (b *HTTPSessionBridge) CreateChatSession(ctx context.Context, principalID, 
 }
 
 // CheckSessionOwner reads the session as the person: the bridge answers 404
-// for one that is missing and for one that is someone else's.
+// "session not found" for one that is missing and for one that is someone
+// else's.
 func (b *HTTPSessionBridge) CheckSessionOwner(ctx context.Context, principalID, sessionID string) error {
 	err := b.do(ctx, http.MethodGet, "/sessions/"+url.PathEscape(sessionID), principalID, nil, nil)
-	if bridgeStatusOf(err) == http.StatusNotFound {
+	if bridgeAnsweredNotFound(err, bridgeSessionNotFoundBody) {
 		return fmt.Errorf("no session %s for %s: %w", sessionID, principalID, ErrTargetNotFound)
 	}
 	return err
@@ -543,7 +565,7 @@ func openQuestionFrom(open []bridgeSignal, signalID string) (OpenQuestion, error
 // the bridge holds the send to sessions the person owns.
 func (b *HTTPSessionBridge) SendMessageAsPerson(ctx context.Context, principalID, sessionID, text string) error {
 	err := b.do(ctx, http.MethodPost, "/sessions/"+url.PathEscape(sessionID)+"/send", principalID, msg.SendMessageRequest{Message: text}, nil)
-	if bridgeStatusOf(err) == http.StatusNotFound {
+	if bridgeAnsweredNotFound(err, bridgeSessionNotFoundBody) {
 		return fmt.Errorf("no session %s for %s: %w", sessionID, principalID, ErrTargetNotFound)
 	}
 	return err
@@ -556,10 +578,12 @@ func (b *HTTPSessionBridge) AnswerSignal(ctx context.Context, principalID, signa
 		DeliveredVia string `json:"delivered_via"`
 	}
 	err := b.do(ctx, http.MethodPost, "/signals/"+url.PathEscape(signalID)+"/answer", principalID, map[string]any{"answers": answers}, &answer)
-	switch bridgeStatusOf(err) {
-	case http.StatusNotFound:
+	// The bridge answers "session not found" too when the signal's session
+	// row is gone.
+	if bridgeAnsweredNotFound(err, bridgeSignalNotFoundBody, bridgeSessionNotFoundBody) {
 		return "", fmt.Errorf("no signal %s for %s: %w", signalID, principalID, ErrTargetNotFound)
-	case http.StatusConflict:
+	}
+	if bridgeStatusOf(err) == http.StatusConflict {
 		return "", fmt.Errorf("%v: %w", err, ErrSignalNotAnswerable)
 	}
 	return answer.DeliveredVia, err
