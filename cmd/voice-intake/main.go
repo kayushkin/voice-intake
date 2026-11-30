@@ -4,12 +4,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/kayushkin/llm-bridge/servicesettings"
@@ -62,35 +60,8 @@ func main() {
 	server.SetAppReleaseDirectory(filepath.Join(dataDirectory, "app-releases"))
 	server.SetAppReleasePublishToken(registry.String(voiceintake.SettingAppReleasePublishToken))
 
-	modelStoreURL := absorbedStores.ModelStoreURL
-	server.SetSettingValidator(voiceintake.SettingAddresseeCheckModelRole, func(ctx context.Context, role string) error {
-		var answer struct {
-			Roles []string `json:"roles"`
-		}
-		if err := getJSON(ctx, modelStoreURL+"/api/roles", absorbedStores.ServiceToken, &answer); err != nil {
-			return fmt.Errorf("%w: model-store: %v", servicesettings.ErrSettingOwnerUnavailable, err)
-		}
-		for _, known := range answer.Roles {
-			if known == role {
-				return nil
-			}
-		}
-		return fmt.Errorf("model-store has no role %q; it has %s", role, strings.Join(answer.Roles, ", "))
-	})
-	validateModel := func(ctx context.Context, model string) error {
-		var models []struct {
-			ID string `json:"id"`
-		}
-		if err := getJSON(ctx, modelStoreURL+"/api/models", absorbedStores.ServiceToken, &models); err != nil {
-			return fmt.Errorf("%w: model-store: %v", servicesettings.ErrSettingOwnerUnavailable, err)
-		}
-		for _, known := range models {
-			if known.ID == model {
-				return nil
-			}
-		}
-		return fmt.Errorf("model-store has no model with id %q", model)
-	}
+	modelStore := voiceintake.NewModelStoreChecks(absorbedStores)
+	server.SetSettingValidator(voiceintake.SettingAddresseeCheckModelRole, modelStore.CheckRole)
 	server.SetSettingValidator(voiceintake.SettingTranscriber, func(ctx context.Context, name string) error {
 		_, err := transcribers.Named(name)
 		return err
@@ -105,8 +76,8 @@ func main() {
 		}
 		return nil
 	}
-	server.SetSettingValidator(voiceintake.SettingDefaultModel, validateModel)
-	server.SetSettingValidator(voiceintake.SettingRaisedModel, validateModel)
+	server.SetSettingValidator(voiceintake.SettingDefaultModel, modelStore.CheckModel)
+	server.SetSettingValidator(voiceintake.SettingRaisedModel, modelStore.CheckModel)
 	server.SetSettingValidator(voiceintake.SettingInstanceID, validateInstance)
 	server.SetSettingValidator(voiceintake.SettingRaisedInstanceID, validateInstance)
 	registry.OnChange(func(key string) {
@@ -125,26 +96,4 @@ func main() {
 	log.Printf("voice-intake listening on %s, llm-bridge-server at %s, principal-store at %s, model-store at %s", address, bridgeURL, absorbedStores.PrincipalStoreURL, absorbedStores.ModelStoreURL)
 	httpServer := &http.Server{Addr: address, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(httpServer.ListenAndServe())
-}
-
-// getJSON sends serviceToken as X-LLM-Bridge-Service-Token unless it is empty.
-func getJSON(ctx context.Context, url, serviceToken string, into any) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	if serviceToken != "" {
-		request.Header.Set("X-LLM-Bridge-Service-Token", serviceToken)
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s answered %d", url, response.StatusCode)
-	}
-	return json.NewDecoder(response.Body).Decode(into)
 }
