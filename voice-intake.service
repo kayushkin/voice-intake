@@ -15,7 +15,7 @@ Environment=VOICE_INTAKE_ADDR=127.0.0.1:8332
 # see README "Host setup".
 
 WorkingDirectory=%h/repos/voice-intake
-Restart=on-failure
+Restart=always
 RestartSec=5
 
 [Install]
