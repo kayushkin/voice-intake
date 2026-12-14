@@ -38,6 +38,34 @@ echo "==> Building $BINARY..."
 go build -o "$BINARY" ./cmd/voice-intake
 echo "    built: $(ls -lh "$BINARY" | awk '{print $5}')"
 
+# Read the revision from every binary just built, before anything is stopped or
+# installed. A binary with no vcs.revision cannot be traced to a commit, and they
+# must all agree, since deploy-gate record writes one revision to the ledger.
+echo "==> Checking provenance..."
+vcs_revision=""
+for built in "speech-server/speech-server" "$BINARY"; do
+  buildinfo="$(go version -m "$built")"
+  built_revision="$(printf '%s\n' "$buildinfo" | awk -F= '$1 ~ /[[:space:]]vcs\.revision$/ {print $2}')"
+  built_modified="$(printf '%s\n' "$buildinfo" | awk -F= '$1 ~ /[[:space:]]vcs\.modified$/ {print $2}')"
+  if [ -z "$built_revision" ]; then
+    echo "    REFUSING TO INSTALL: $built carries no vcs.revision, so nothing can tie it" >&2
+    echo "    back to a commit. 'go build' writes no VCS stamp when it finds no .git" >&2
+    echo "    directory; the usual cause is building from a git worktree. Build from the main clone." >&2
+    exit 1
+  fi
+  if [ -n "$vcs_revision" ] && [ "$built_revision" != "$vcs_revision" ]; then
+    echo "    REFUSING TO INSTALL: $built carries $built_revision, but the binaries built before it carry $vcs_revision." >&2
+    exit 1
+  fi
+  vcs_revision="$built_revision"
+  if [ "$built_modified" = "true" ]; then
+    echo "    WARNING: $built was built from a dirty tree (vcs.modified=true); $built_revision names" >&2
+    echo "    the commit it was built near, not the source it was built from." >&2
+  fi
+done
+echo "    vcs.revision=$vcs_revision"
+
+
 # A set VOICE_INTAKE_ variable that settings.go does not declare stops the new
 # binary at boot. Ask before the old one is stopped: build the registry from the
 # running service's own environment. The test prints a verdict, never a value.
@@ -128,4 +156,4 @@ fi
 echo "==> Done."
 
 # Last act: write this deploy to repo-store's ledger, so the next agent sees what is live.
-( cd "$(dirname "$0")" && "$HOME/bin/deploy-gate" record )
+( cd "$(dirname "$0")" && DEPLOY_GATE_BUILT_REVISION="$vcs_revision" "$HOME/bin/deploy-gate" record )
