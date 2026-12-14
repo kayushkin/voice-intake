@@ -43,6 +43,7 @@ echo "    built: $(ls -lh "$BINARY" | awk '{print $5}')"
 # must all agree, since deploy-gate record writes one revision to the ledger.
 echo "==> Checking provenance..."
 vcs_revision=""
+vcs_modified=""
 for built in "speech-server/speech-server" "$BINARY"; do
   buildinfo="$(go version -m "$built")"
   built_revision="$(printf '%s\n' "$buildinfo" | awk -F= '$1 ~ /[[:space:]]vcs\.revision$/ {print $2}')"
@@ -58,6 +59,8 @@ for built in "speech-server/speech-server" "$BINARY"; do
     exit 1
   fi
   vcs_revision="$built_revision"
+  # One binary built from a modified tree makes the whole deploy modified.
+  [ "$vcs_modified" = "true" ] || vcs_modified="$built_modified"
   if [ "$built_modified" = "true" ]; then
     echo "    WARNING: $built was built from a dirty tree (vcs.modified=true); $built_revision names" >&2
     echo "    the commit it was built near, not the source it was built from." >&2
@@ -156,4 +159,4 @@ fi
 echo "==> Done."
 
 # Last act: write this deploy to repo-store's ledger, so the next agent sees what is live.
-( cd "$(dirname "$0")" && DEPLOY_GATE_BUILT_REVISION="$vcs_revision" "$HOME/bin/deploy-gate" record )
+( cd "$(dirname "$0")" && DEPLOY_GATE_BUILT_REVISION="$vcs_revision" DEPLOY_GATE_BUILT_MODIFIED="$vcs_modified" "$HOME/bin/deploy-gate" record )
