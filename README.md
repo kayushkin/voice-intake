@@ -380,6 +380,10 @@ deployed commit when `~/.config/speech-server/remote.env` sets
 `SPEECH_SERVER_REMOTE_HOST` (an ssh destination) and
 `SPEECH_SERVER_REMOTE_DIRECTORY` (a folder there, with a `build.env` of its
 own); a far machine that cannot be reached is a warning, not a failed deploy.
+Run the far one as a system service in a slice of its own with `MemoryMin`,
+`CPUWeight` and `IOWeight`. Under the user's services the kernel applies none
+of them, and on 2026-12-28 a busy machine dropped the program's code from
+memory and took 20 seconds to answer.
 
 The prompt every voice session reads is the project prompt
 collection rooted at `VOICE_INTAKE_SESSION_WORKING_DIR`, kept in agent-store
