@@ -3,7 +3,10 @@ package voiceintake
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -360,4 +363,54 @@ func TestTheRegularPoolCheckReplacesAStoppedSession(t *testing.T) {
 	if _, ids, _, stopped := h.bridge.snapshot(); len(ids) != 2 || len(stopped) != 1 {
 		t.Fatalf("sessions %v stopped %v, want one replaced once", ids, stopped)
 	}
+}
+
+// sleepingTranscriber is a transcriber that counts how often it is woken.
+type sleepingTranscriber struct {
+	queueTranscriber
+	woken chan string
+	name  string
+}
+
+func (s *sleepingTranscriber) WakeUp(context.Context) error {
+	s.woken <- s.name
+	return nil
+}
+
+func TestARecordingsStartWakesTheTranscribersAndTheTurnDetector(t *testing.T) {
+	woken := make(chan string, 4)
+	first := &sleepingTranscriber{woken: woken, name: "first"}
+	backup := &sleepingTranscriber{woken: woken, name: "backup"}
+	transcriber, err := Transcribers{"one": first, "two": backup}.WithBackup("one", "two", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeSpeechService("one", transcriber)
+	names := []string{<-woken, <-woken}
+	sort.Strings(names)
+	if names[0] != "backup" || names[1] != "first" {
+		t.Fatalf("woken = %v, want both once", names)
+	}
+
+	// Through the HTTP API: a second of silence reaches the service before
+	// any audio of the person's does.
+	h, _ := newStreamingHarness(t, turnDetectionEnvironment, "unused")
+	turnServer := make(chan int, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		turnServer <- len(body)
+		_, _ = w.Write([]byte(`{"turn_complete_probability":0.5}`))
+	}))
+	t.Cleanup(server.Close)
+	h.dispatcher.SetTurnDetector(NewSpeechServerTurnDetector(server.URL))
+	utteranceID := h.createStreamingUtterance("wake-1", "quick", "endpoint")
+	select {
+	case size := <-turnServer:
+		if size != segmentAudioSampleRate*2 {
+			t.Fatalf("woken with %d bytes, want a second of silence", size)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the turn detector was not woken when the recording started")
+	}
+	h.stop(utteranceID, StopReasonUser)
 }

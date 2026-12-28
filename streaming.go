@@ -228,7 +228,9 @@ func (d *Dispatcher) StartStream(utterance Utterance, options StreamOptions) err
 			detector: d.detector, stopRecording: make(chan struct{}), highPass: newHighPassFilter(options.HighPassCutoffHertz)}
 		if options.TurnCompleteThreshold > 0 {
 			stream.turnDetector = d.turnDetector
+			go wakeSpeechService("turn detector", stream.turnDetector)
 		}
+		go wakeSpeechService(options.TranscriberName, transcriber)
 		if !options.Replay {
 			// A replay feeds its own audio and always stops itself.
 			stream.idleTimer = time.AfterFunc(streamIdleLimit, func() {

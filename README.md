@@ -90,6 +90,11 @@ goes like this (`turn_detection.go`):
 - Between the two it is unsure. Then, until it has answered once, and whenever it fails, the plain rule holds: `endpoint_silence_ms` of silence ends the segment. A failure is logged once per recording and is no error for the phone.
 - If the person speaks on, the words transcribed at the pause go out as a `partial_transcript`, and the segment goes on.
 
+When a recording starts, the transcriber, the backup and the turn detector each
+get one second of silence to work on. A service that has been idle answers its
+first call slowly, and this way that call is over before the person has
+finished speaking. A wake-up that fails, or takes over a second, is a log line.
+
 While a person speaks, `partial_transcript_interval_ms` of audio at a time,
 everything said so far in the segment (its last 30 seconds) is transcribed
 again and sent as `partial_transcript`. One runs at a time, and each waits at
