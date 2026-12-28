@@ -102,7 +102,7 @@ least four times as long as the last one took.
 
 ## Replays
 
-A replay runs a stored recording through the streaming path at the pace it was spoken, in 200 ms chunks, or sends a stored text, under a named **configuration**: detector and `endpoint_silence_ms`, `transcriber`, `dispatch` (`session`, `oneshot` — one `POST /instances/{id}/oneshot` call with no tools — or `none`), `instance_id`, `model`, `effort`, `working_directory` and the `prompt_variant` it stands for, `service_tier`, the turn detector's `turn_complete_threshold` (0: not asked), `turn_check_silence_ms` and `maximum_turn_silence_ms`, `warm_session` (start the session first and give it 15 s, as the pool would) and `max_budget_usd` (required for sessions). The replay stops as the phone would: on `stop_recording`, or with reason `user` where the recording ends. Its sessions are stopped and archived once their turn is over. A recording's true speech end, from word times, is what `endpoint_delay` is measured against. `GET /api/voice/latency?group_by=configuration` reports per configuration the medians of `endpoint_delay`, `detected_speech_end_error`, `transcription`, `speech_end_to_transcribed`, `dispatched_to_first_block`, `dispatched_to_result`, `speech_end_to_first_block` and `speech_end_to_result` (speech end is the true end for a recording and the send for a text), the mean word accuracy against the expected text (spoken numbers read as digits), and the sum of the turns' reported cost.
+A replay runs a stored recording through the streaming path at the pace it was spoken, in 200 ms chunks, or sends a stored text, under a named **configuration**: detector and `endpoint_silence_ms`, `transcriber`, `dispatch` (`session`, `oneshot` — one `POST /instances/{id}/oneshot` call with no tools — or `none`), `instance_id`, `model`, `effort`, `working_directory` and the `prompt_variant` it stands for, `service_tier`, the turn detector's `turn_complete_threshold` (0: not asked), `turn_check_silence_ms` and `maximum_turn_silence_ms`, `warm_session` (start the session first and give it 15 s, as the pool did before it prepared sessions), `prepared_session` (with `warm_session`: send it the preparation message and wait for the reply, as the pool does) and `max_budget_usd` (required for sessions). The replay stops as the phone would: on `stop_recording`, or with reason `user` where the recording ends. Its sessions are stopped and archived once their turn is over. A recording's true speech end, from word times, is what `endpoint_delay` is measured against. `GET /api/voice/latency?group_by=configuration` reports per configuration the medians of `endpoint_delay`, `detected_speech_end_error`, `transcription`, `speech_end_to_transcribed`, `dispatched_to_first_block`, `dispatched_to_result`, `speech_end_to_first_block` and `speech_end_to_result` (speech end is the true end for a recording and the send for a text), the mean word accuracy against the expected text (spoken numbers read as digits), and the sum of the turns' reported cost.
 
 ## How segments are dispatched
 
@@ -180,6 +180,18 @@ once. Confirm, cancel and expiry race safely: the first to change
 words survive a restart of this service, with their own expiry.
 
 ## The pool
+
+**A waiting session is prepared** (`prepare_waiting_sessions`). A model reads
+a session's whole prompt with the session's first message, and with 65,000
+tokens of it that cost the person 2 to 4 seconds of silence. So the service
+sends each waiting session one fixed message, and the session counts as ready
+when its reply has come. Words that arrive meanwhile wait for that session,
+which is further along than a new one would be. The message is the same for
+every session, because the provider recognizes what it has read by its exact
+beginning: after the first, a preparation reads the prompt from the
+provider's cache. It shows in the chat as the conversation's first exchange;
+its reply never goes to the phone.
+
 
 `pool_size` sessions per person are started ahead of speech, with the default
 effort, model, instance and working directory, and titled "Voice: ready for
@@ -304,6 +316,8 @@ not declared stops the start.
 | `ultra_instance_id` | empty: `instance_id` | `VOICE_INTAKE_ULTRA_INSTANCE_ID` |
 | `ultra_model` | empty: `default_model` | `VOICE_INTAKE_ULTRA_MODEL` |
 | `ultra_effort` | ultra | `VOICE_INTAKE_ULTRA_EFFORT` |
+| `ultra_service_tier` | empty: the provider's own | `VOICE_INTAKE_ULTRA_SERVICE_TIER` |
+| `prepare_waiting_sessions` | true | `VOICE_INTAKE_PREPARE_WAITING_SESSIONS` |
 
 These are stored and changed like the ones above, and checked with the same
 owners. Read only from the environment: `VOICE_INTAKE_TURN_DETECTION_URL` (a
