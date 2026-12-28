@@ -15,6 +15,9 @@ Environment=VOICE_INTAKE_ADDR=127.0.0.1:8332
 # see README "Host setup".
 
 WorkingDirectory=%h/repos/voice-intake
+# Someone is waiting for its answers: stop it after other services when memory
+# runs low (100 is the lowest a user unit may ask for).
+OOMScoreAdjust=100
 Restart=always
 RestartSec=5
 
