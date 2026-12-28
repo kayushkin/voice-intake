@@ -43,6 +43,7 @@ func main() {
 	settings := func() voiceintake.DispatchSettings { return voiceintake.DispatchSettingsFrom(registry) }
 	principals := voiceintake.NewPrincipalStoreVerifier(absorbedStores.PrincipalStoreURL, absorbedStores.ServiceToken, time.Now)
 	pool := voiceintake.NewSessionPool(store, bridge, settings, principals, time.Now)
+	pool.SetBriefings(registry.StringMap(voiceintake.SettingBriefingCommands))
 	dispatcher := voiceintake.NewDispatcher(store, bridge, addresseeJudge, pool, settings, time.Now, filepath.Join(dataDirectory, "audio"))
 	transcribers := voiceintake.Transcribers{}
 	for name, inferenceURL := range registry.StringMap(voiceintake.SettingTranscribers) {

@@ -192,6 +192,18 @@ beginning: after the first, a preparation reads the prompt from the
 provider's cache. It shows in the chat as the conversation's first exchange;
 its reply never goes to the phone.
 
+**A briefing answers the everyday questions without a lookup**
+(`briefing_commands`). "What's on today" took 5 to 18 seconds, almost all of it
+the agent calling a calendar. For a person named in this setting, the service
+runs their program after the preparation and sends what it prints (the time,
+their calendar, what is switched on at home) as a second message, which the
+session has also read before it counts as ready. The program is host setup and
+prints that one person's facts; it gets their id in
+`VOICE_INTAKE_BRIEFING_PRINCIPAL_ID` and none of this service's tokens, must
+end within 15 seconds and print at most 32 KB. When it fails, the session is
+used without a briefing and the log says why. A briefing is as old as its
+session, usually under 15 minutes, because the bridge stops an idle session
+then and a new one takes its place.
 
 `pool_size` sessions per person are started ahead of speech, with the default
 effort, model, instance and working directory, and titled "Voice: ready for
@@ -318,6 +330,7 @@ not declared stops the start.
 | `ultra_effort` | ultra | `VOICE_INTAKE_ULTRA_EFFORT` |
 | `ultra_service_tier` | empty: the provider's own | `VOICE_INTAKE_ULTRA_SERVICE_TIER` |
 | `prepare_waiting_sessions` | true | `VOICE_INTAKE_PREPARE_WAITING_SESSIONS` |
+| `briefing_commands` | empty: nobody | `VOICE_INTAKE_BRIEFING_COMMANDS`, from the environment only |
 
 These are stored and changed like the ones above, and checked with the same
 owners. Read only from the environment: `VOICE_INTAKE_TURN_DETECTION_URL` (a

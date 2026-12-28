@@ -490,7 +490,7 @@ func (d *Dispatcher) startWarmSession(ctx context.Context, principalID string, c
 		return "", err
 	}
 	if configuration.PreparedSession {
-		if _, err := prepareSession(ctx, d.bridge, sessionID); err != nil {
+		if err := d.pool.prepare(ctx, principalID, sessionID); err != nil {
 			d.stopAndArchive(sessionID, "it could not be prepared")
 			return "", fmt.Errorf("prepare session %s: %w", sessionID, err)
 		}

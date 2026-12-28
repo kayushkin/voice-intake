@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -182,5 +184,56 @@ func TestAClaudeCodeSessionIsAskedForWordsAsTheyAreWritten(t *testing.T) {
 		if config["include_partial_messages"] != want || config["effort"] != "low" {
 			t.Fatalf("%s: harness_config = %v, want include_partial_messages %v", instanceID, config, want)
 		}
+	}
+}
+
+func briefingProgram(t *testing.T, script string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "briefing")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestAWaitingSessionIsBriefedForItsPersonAlone(t *testing.T) {
+	h := newHarness(t, map[string]string{"VOICE_INTAKE_POOL_SIZE": "1"})
+	t.Setenv("LLMBRIDGE_SERVICE_TOKEN", "a secret of this service")
+	h.pool.SetBriefings(BriefingCommands{testPrincipal: briefingProgram(t, `echo "Dentist at 3 for $VOICE_INTAKE_BRIEFING_PRINCIPAL_ID, token [$LLMBRIDGE_SERVICE_TOKEN]"`)})
+	h.pool.Fill(testPrincipal)
+	h.pool.Fill("principal_999999")
+	h.pool.WaitForFills()
+	created, ids, _, _ := h.bridge.snapshot()
+	if len(ids) != 2 || len(h.bridge.preparedSessions()) != 2 {
+		t.Fatalf("sessions %v, prepared %v; want one prepared for each person", ids, h.bridge.preparedSessions())
+	}
+	mine := ids[0]
+	if created[0].PrincipalID != testPrincipal {
+		mine = ids[1]
+	}
+	h.bridge.mutex.Lock()
+	briefed := append([]string(nil), h.bridge.briefed...)
+	h.bridge.mutex.Unlock()
+	if want := mine + ": Dentist at 3 for " + testPrincipal + ", token []"; len(briefed) != 1 || briefed[0] != want {
+		t.Fatalf("briefed %q, want only %q", briefed, want)
+	}
+}
+
+func TestABriefingThatFailsLeavesThePreparedSessionInUse(t *testing.T) {
+	for name, script := range map[string]string{"fails": "echo no calendar >&2; exit 3", "prints too much": "head -c 40000 /dev/zero | tr '\\0' x"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, map[string]string{"VOICE_INTAKE_POOL_SIZE": "1"})
+			h.pool.SetBriefings(BriefingCommands{testPrincipal: briefingProgram(t, script)})
+			h.pool.Fill(testPrincipal)
+			h.pool.WaitForFills()
+			if len(h.bridge.briefed) != 0 {
+				t.Fatalf("briefed %.80q, want nothing sent", h.bridge.briefed)
+			}
+			h.followUntilDone(h.say("unbriefed", "add milk to my grocery list"))
+			_, ids, sent, _ := h.bridge.snapshot()
+			if answered := sessionByText(t, ids, sent, "add milk to my grocery list"); answered != ids[0] {
+				t.Fatalf("the words went to %s, want the prepared session %s", answered, ids[0])
+			}
+		})
 	}
 }

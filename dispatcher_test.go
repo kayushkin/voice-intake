@@ -37,6 +37,8 @@ type fakeBridge struct {
 	// preparationFails ends each of them instead of answering.
 	prepared         []string
 	preparationFails bool
+	// briefed are the briefings sent, each after its session's id.
+	briefed []string
 	// turns counts the messages sent to each session; interruptedTurns is
 	// the last turn of each that was interrupted, whose result never comes.
 	turns            map[string]int
@@ -112,7 +114,9 @@ func fakeDelta(sessionID, messageID, deltaType, text string) BridgeEvent {
 // result, unless the turn was interrupted first.
 func (b *fakeBridge) SendMessage(ctx context.Context, sessionID, text string) error {
 	b.mutex.Lock()
-	if text == preparationMessage {
+	if strings.HasPrefix(text, briefingIntroduction) {
+		b.briefed = append(b.briefed, sessionID+": "+strings.TrimSpace(strings.TrimPrefix(text, briefingIntroduction)))
+	} else if text == preparationMessage {
 		// Kept apart from the person's words, which the tests compare.
 		b.prepared = append(b.prepared, sessionID)
 		if b.preparationFails {

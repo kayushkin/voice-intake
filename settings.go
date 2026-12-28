@@ -34,6 +34,7 @@ const (
 	SettingSessionWorkingDirectory = "session_working_directory"
 	SettingRaisedEffort            = "raised_effort"
 	SettingTranscribers            = "transcribers"
+	SettingBriefingCommands        = "briefing_commands"
 	SettingSpeechDetectionURL      = "speech_detection_url"
 	SettingAppReleasePublishToken  = "app_release_publish_token"
 	SettingTurnDetectionURL        = "turn_detection_url"
@@ -115,6 +116,8 @@ func SettingDefinitions() []servicesettings.Definition {
 			Description: "Where speech-server answers, for example http://127.0.0.1:<port>: streamed audio is scored there by its Silero voice activity detector. Empty: streaming utterances are refused with 503."},
 		{Key: SettingTurnDetectionURL, EnvironmentVariable: "VOICE_INTAKE_TURN_DETECTION_URL", Kind: wiring, ValueType: text,
 			Description: "Where a speech-server with a turn model answers POST /turn, for example http://127.0.0.1:<port>: whether a speaker who went quiet has finished. Empty: segments end by silence alone."},
+		{Key: SettingBriefingCommands, EnvironmentVariable: "VOICE_INTAKE_BRIEFING_COMMANDS", Kind: wiring, ValueType: msg.ServiceSettingValueTypeStringMap,
+			Description: "Per person, a program that prints facts worth having to hand when they speak, such as their calendar, as principal_id:path pairs separated by commas. Its output goes into each session waiting for that person, after the preparation message; prepare_waiting_sessions must be on. It runs with no arguments and none of this service's secrets. Empty: no one is briefed."},
 		{Key: SettingPoolCheckInterval, EnvironmentVariable: "VOICE_INTAKE_POOL_CHECK_INTERVAL_SECONDS", Kind: behavior, ValueType: integer, Default: "60",
 			Description: "How often the waiting sessions are checked and the ones the bridge has stopped are replaced, so that one is ready before a recording starts. Zero: they are checked only when a recording starts."},
 		{Key: SettingAppReleasePublishToken, EnvironmentVariable: "VOICE_INTAKE_APP_RELEASE_PUBLISH_TOKEN", Kind: secret, ValueType: text,
