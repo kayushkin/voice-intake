@@ -13,6 +13,18 @@ cd "$(dirname "$0")/.."
 revision="$(git rev-parse HEAD)"
 remote() { ssh -o BatchMode=yes -o ConnectTimeout=15 "$SPEECH_SERVER_REMOTE_HOST" "$@"; }
 
+# The build there takes minutes when that machine is busy, so a server whose own
+# folder is the same at both commits is left running. A change in llm-bridge
+# alone does not count: run this with SPEECH_SERVER_REBUILD=1 to carry one over.
+running="$(remote 'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  address="$(systemctl --user show -p Environment --value speech-server.service | tr " " "\n" | sed -n "s/^SPEECH_SERVER_ADDR=//p")"
+  curl -sf --max-time 10 "http://$address/health"' | sed -n 's/.*"built_revision":"\([0-9a-f]*\)".*/\1/p' || true)"
+if [ -z "${SPEECH_SERVER_REBUILD:-}" ] && [ -n "$running" ] && git cat-file -e "$running^{commit}" 2>/dev/null &&
+  git diff --quiet "$running" HEAD -- speech-server ':!speech-server/deploy-remote.sh'; then
+  echo "    it runs $running, whose speech-server is the same: left as it is"
+  exit 0
+fi
+
 # Only committed files travel, so the binary there is the commit it names.
 remote "mkdir -p '$SPEECH_SERVER_REMOTE_DIRECTORY/build/voice-intake' '$SPEECH_SERVER_REMOTE_DIRECTORY/build/llm-bridge'"
 git archive HEAD speech-server | remote "tar -x -C '$SPEECH_SERVER_REMOTE_DIRECTORY/build/voice-intake'"
