@@ -99,6 +99,17 @@ done
 curl -sfS "http://$SPEECH_ADDR/health" >/dev/null || { echo "ERROR: speech-server did not answer /health"; journalctl --user -u speech-server.service -n 20 --no-pager; exit 1; }
 echo "    speech-server answers on $SPEECH_ADDR"
 
+# A second speech-server on a machine with a graphics card, when this host has
+# one set up (README "Host setup"). It may be off: voice-intake then uses the one
+# here, so a failure is said and does not stop the deploy.
+SPEECH_SERVER_REMOTE_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/speech-server/remote.env"
+if [ -f "$SPEECH_SERVER_REMOTE_ENV" ]; then
+  echo "==> Building and restarting the far speech-server..."
+  if ! ( set -a; . "$SPEECH_SERVER_REMOTE_ENV"; set +a; ./speech-server/deploy-remote.sh ); then
+    echo "    WARNING: the far speech-server was NOT updated; it runs its earlier build or none. Run speech-server/deploy-remote.sh once it is reachable." >&2
+  fi
+fi
+
 echo "==> Stopping $SERVICE..."
 systemctl --user stop "$SERVICE" 2>/dev/null || true
 sleep 1

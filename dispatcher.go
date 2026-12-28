@@ -20,6 +20,10 @@ import (
 // for its result before the turn is counted as finished without one.
 const sessionTurnLimit = 5 * time.Minute
 
+// ultraTurnLimit is sessionTurnLimit for an ultra question, which works for
+// as long as the question needs.
+const ultraTurnLimit = 45 * time.Minute
+
 // streamOpenWait is how long a dispatch waits for the event stream to open
 // before it sends anyway. The bridge replays the current turn to a late
 // subscriber, so sending first loses no event; waiting only keeps it simple.
@@ -60,6 +64,8 @@ type Dispatcher struct {
 	// when none are set.
 	detector     SpeechDetector
 	transcribers Transcribers
+	// turnDetector is nil when none is set: segments end by silence alone.
+	turnDetector TurnDetector
 	// replayRecordingDirectory holds the recordings replays read.
 	replayRecordingDirectory string
 
@@ -80,6 +86,9 @@ func (d *Dispatcher) SetSpeechServices(detector SpeechDetector, transcribers Tra
 	d.transcribers = transcribers
 }
 
+// SetTurnDetector gives streaming utterances a turn detector.
+func (d *Dispatcher) SetTurnDetector(turnDetector TurnDetector) { d.turnDetector = turnDetector }
+
 // Dispatch modes of a replay configuration.
 const (
 	DispatchSession = "session"
@@ -96,6 +105,7 @@ type dispatchOverrides struct {
 	model            string
 	effort           string
 	workingDirectory string
+	serviceTier      string
 	maxBudgetUSD     float64
 	// warmSessionID is a session started before the replay, taken by the
 	// first dispatch, as a pooled one would be.
@@ -148,6 +158,9 @@ type runSession struct {
 	// withheld drops the session's events: the addressee check judged the
 	// words were not meant for the assistant.
 	withheld bool
+	// firstTextSeen is true once the turn now running has written words of
+	// its reply.
+	firstTextSeen bool
 	// followUpSequence is the session_follow_ups row of the turn now
 	// running; zero while the first message's turn runs.
 	followUpSequence int64
@@ -190,8 +203,11 @@ type utteranceRun struct {
 	audio                *utteranceAudio
 	mode                 string
 	trigger              string
-	stream               *audioStream
-	overrides            *dispatchOverrides
+	// depth is the depth the client asked for; words that ask for ultra
+	// raise it.
+	depth     string
+	stream    *audioStream
+	overrides *dispatchOverrides
 	// speechOpen is true while the stream's detector hears a segment of
 	// speech not yet ended; segmentsCut counts the segments the stream has
 	// cut. While speech is open, or a cut segment is not handled yet, the
@@ -246,7 +262,7 @@ func (d *Dispatcher) runFor(utterance Utterance) (*utteranceRun, error) {
 	if target.Kind == "" {
 		target = PoolTarget
 	}
-	run := &utteranceRun{dispatcher: d, utteranceID: utterance.UtteranceID, principalID: utterance.PrincipalID, hub: newEventHub(), mode: utterance.Mode, trigger: utterance.Trigger,
+	run := &utteranceRun{dispatcher: d, utteranceID: utterance.UtteranceID, principalID: utterance.PrincipalID, hub: newEventHub(), mode: utterance.Mode, trigger: utterance.Trigger, depth: utterance.Depth,
 		jobs: make(chan func(), 64), stopped: make(chan struct{}), segments: map[int]Segment{}, sessions: map[string]*runSession{}, target: target,
 		confirmBeforeSend: utterance.ConfirmBeforeSend && target.heldForConfirmation()}
 	if err := run.loadFromStore(utterance); err != nil {
@@ -357,7 +373,9 @@ func (d *Dispatcher) Start(utterance Utterance) error {
 	if _, err := d.runFor(utterance); err != nil {
 		return err
 	}
-	d.pool.Refresh(utterance.PrincipalID)
+	if utterance.Target.Kind != TargetTranscriptOnly {
+		d.pool.Refresh(utterance.PrincipalID)
+	}
 	return nil
 }
 
@@ -633,7 +651,8 @@ func (run *utteranceRun) processReadySegments() {
 			run.spokenTexts = append(run.spokenTexts, strings.TrimSpace(segment.Text))
 			run.mutex.Unlock()
 		}
-		if spoken && !run.collectsOneMessage() {
+		sendsNow := spoken && !run.collectsOneMessage() && run.target.Kind != TargetTranscriptOnly
+		if sendsNow {
 			// A session or signal target, and any utterance whose words wait
 			// for confirmation, sends nothing here: spokenTexts goes as one
 			// message at finish, or at confirmation.
@@ -797,6 +816,7 @@ func (run *utteranceRun) sendIntoConversation(ctx context.Context, session *runS
 	session.awaitingOwnMessage = true
 	session.awaitedText = strings.TrimSpace(text)
 	session.turnFinished = false
+	session.firstTextSeen = false
 	run.mutex.Unlock()
 	sequence, err := d.store.InsertSessionFollowUp(run.utteranceID, SessionFollowUp{SessionID: session.sessionID, SegmentIndexes: segmentIndexes,
 		Text: text, InterruptedReply: interruptedReply, SentAtMs: d.now().UnixMilli()})
@@ -867,7 +887,11 @@ func (run *utteranceRun) readSession(session *runSession) {
 		return
 	}
 	session.reading = true
-	streamContext, cancelStream := context.WithTimeout(context.Background(), sessionTurnLimit)
+	turnLimit := sessionTurnLimit
+	if run.depth == DepthUltra {
+		turnLimit = ultraTurnLimit
+	}
+	streamContext, cancelStream := context.WithTimeout(context.Background(), turnLimit)
 	session.cancelStream = cancelStream
 	run.mutex.Unlock()
 	connected, streamEnded := make(chan struct{}), make(chan struct{})
@@ -1124,7 +1148,7 @@ func (run *utteranceRun) dispatch(ctx context.Context, segmentIndexes []int, tex
 		sessionID, choice.instanceID = created, instanceID
 	case !pooled:
 		created, err := d.bridge.CreateSession(ctx, SessionCreation{PrincipalID: run.principalID, InstanceID: choice.instanceID, Effort: effort,
-			Model: choice.model, WorkingDirectory: choice.workingDirectory, DisplayName: text, MaxBudgetUSD: choice.maxBudgetUSD})
+			Model: choice.model, WorkingDirectory: choice.workingDirectory, DisplayName: text, MaxBudgetUSD: choice.maxBudgetUSD, ServiceTier: choice.serviceTier})
 		if err != nil {
 			run.recordError(fmt.Sprintf("segments %v: start a session: %v", segmentIndexes, err))
 			return nil, err
@@ -1138,7 +1162,7 @@ func (run *utteranceRun) dispatch(ctx context.Context, segmentIndexes []int, tex
 	session := &runSession{sessionID: sessionID, segmentIndexes: segmentIndexes, text: text, role: RoleSpeculative, ownedByVoiceIntake: true}
 	record := UtteranceSession{SessionID: sessionID, UtteranceID: run.utteranceID, SegmentIndexes: segmentIndexes, Text: text, Role: RoleSpeculative,
 		Pooled: pooled, PooledSessionState: pooledState, Effort: effort, Model: choice.model, InstanceID: choice.instanceID,
-		WorkingDirectory: choice.workingDirectory, DispatchStartedAtMs: started.UnixMilli()}
+		WorkingDirectory: choice.workingDirectory, ServiceTier: choice.serviceTier, DispatchStartedAtMs: started.UnixMilli()}
 	if err := d.store.InsertUtteranceSession(record); err != nil {
 		log.Printf("[dispatch] ERROR %s: record session %s: %v", run.utteranceID, sessionID, err)
 	}
@@ -1278,6 +1302,7 @@ type sessionChoice struct {
 	model            string
 	effort           string
 	workingDirectory string
+	serviceTier      string
 	maxBudgetUSD     float64
 	usePool          bool
 	warmSessionID    string
@@ -1286,15 +1311,16 @@ type sessionChoice struct {
 	chatSession bool
 }
 
-// sessionChoice reads it: a replay's configuration; else the raised
-// instance, model and effort for long mode or an effort-raising phrase; else
-// the defaults, from the pool when one is ready.
+// sessionChoice reads it: a replay's configuration; else the ultra
+// instance, model and effort when the client or the words ask for ultra;
+// else the raised ones for long mode or an effort-raising phrase; else the
+// defaults, from the pool when one is ready.
 func (run *utteranceRun) sessionChoice(text string, settings DispatchSettings) sessionChoice {
 	run.mutex.Lock()
 	defer run.mutex.Unlock()
 	if o := run.overrides; o != nil {
 		choice := sessionChoice{instanceID: o.instanceID, model: o.model, effort: o.effort, workingDirectory: o.workingDirectory,
-			maxBudgetUSD: o.maxBudgetUSD, warmSessionID: o.warmSessionID}
+			maxBudgetUSD: o.maxBudgetUSD, warmSessionID: o.warmSessionID, serviceTier: o.serviceTier}
 		o.warmSessionID = ""
 		return choice
 	}
@@ -1305,6 +1331,17 @@ func (run *utteranceRun) sessionChoice(text string, settings DispatchSettings) s
 	}
 	choice := sessionChoice{instanceID: settings.InstanceID, model: settings.DefaultModel, effort: effortFor(text, settings),
 		workingDirectory: settings.WorkingDirectory}
+	if run.depth == DepthUltra || asksForUltra(text) {
+		run.depth = DepthUltra
+		choice.effort = settings.UltraEffort
+		if settings.UltraInstanceID != "" {
+			choice.instanceID = settings.UltraInstanceID
+		}
+		if settings.UltraModel != "" {
+			choice.model = settings.UltraModel
+		}
+		return choice
+	}
 	if run.mode == "long" || choice.effort != settings.DefaultEffort {
 		choice.effort = settings.RaisedEffort
 		if settings.RaisedInstanceID != "" {
@@ -1315,7 +1352,7 @@ func (run *utteranceRun) sessionChoice(text string, settings DispatchSettings) s
 		}
 		return choice
 	}
-	choice.usePool = true
+	choice.usePool, choice.serviceTier = true, settings.DefaultServiceTier
 	return choice
 }
 
@@ -1339,17 +1376,21 @@ func (run *utteranceRun) streamSession(ctx context.Context, session *runSession,
 		// An interrupted turn's events: all of them while it ends, and any
 		// that carry its message ids afterwards.
 		ofInterruptedTurn := session.discarding ||
-			((eventType == msg.EventBlock || eventType == msg.EventResult) && messageID != "" && session.interruptedMessageIDs[messageID])
+			((eventType == msg.EventBlock || eventType == msg.EventStream || eventType == msg.EventResult) && messageID != "" && session.interruptedMessageIDs[messageID])
 		awaiting := session.awaitingOwnMessage
 		if !ofInterruptedTurn && awaiting && eventType == msg.EventUserMessage &&
 			(session.awaitedText == "" || strings.TrimSpace(messageText) == session.awaitedText) {
 			session.awaitingOwnMessage = false
 		}
-		if !ofInterruptedTurn && !awaiting && eventType == msg.EventBlock && messageID != "" {
+		if !ofInterruptedTurn && !awaiting && (eventType == msg.EventBlock || eventType == msg.EventStream) && messageID != "" {
 			if session.turnMessageIDs == nil {
 				session.turnMessageIDs = map[string]bool{}
 			}
 			session.turnMessageIDs[messageID] = true
+		}
+		firstText := !ofInterruptedTurn && !awaiting && !session.firstTextSeen && writesReplyText(eventType, event.Data)
+		if firstText {
+			session.firstTextSeen = true
 		}
 		followUpSequence := session.followUpSequence
 		run.mutex.Unlock()
@@ -1360,6 +1401,17 @@ func (run *utteranceRun) streamSession(ctx context.Context, session *runSession,
 			return true
 		}
 		at := d.now().UnixMilli()
+		if firstText {
+			var err error
+			if followUpSequence == 0 {
+				err = d.store.SetSessionFirstText(session.sessionID, at)
+			} else {
+				err = d.store.SetFollowUpFirstText(followUpSequence, at)
+			}
+			if err != nil {
+				log.Printf("[dispatch] ERROR %s: %v", run.utteranceID, err)
+			}
+		}
 		switch eventType {
 		case msg.EventBlock:
 			var err error
@@ -1452,6 +1504,26 @@ func eventMessageIDAndText(data json.RawMessage) (messageID, text string) {
 		text = event.Result.Text
 	}
 	return event.MessageID, text
+}
+
+// writesReplyText reports whether an event holds words of the reply itself:
+// a text delta of a stream event, or a finished text block. Thinking, tool
+// calls and anything hidden are not the reply.
+func writesReplyText(eventType msg.EventType, data json.RawMessage) bool {
+	if eventType != msg.EventStream && eventType != msg.EventBlock {
+		return false
+	}
+	var event struct {
+		Stream *msg.HarnessStream `json:"stream"`
+		Block  *msg.BlockEvent    `json:"block"`
+	}
+	if err := json.Unmarshal(data, &event); err != nil {
+		return false
+	}
+	if event.Stream != nil && event.Stream.Delta != nil && !event.Stream.Hidden {
+		return event.Stream.Delta.Type == msg.DeltaText && strings.TrimSpace(event.Stream.Delta.Text) != ""
+	}
+	return event.Block != nil && event.Block.Block != nil && event.Block.Block.Text != nil && strings.TrimSpace(event.Block.Block.Text.Text) != ""
 }
 
 // resultReply reads the reply text and the turn's cost from a result event

@@ -128,6 +128,13 @@ type ReplayConfiguration struct {
 	// live settings of the same names; zero turns each off.
 	HighPassCutoffHertz                 int     `json:"high_pass_cutoff_hz"`
 	MinimumSegmentMeanSpeechProbability float64 `json:"minimum_segment_mean_speech_probability"`
+	// The turn detector's live settings of the same names; a threshold of
+	// zero does not ask it.
+	TurnCompleteThreshold float64 `json:"turn_complete_threshold"`
+	TurnCheckSilenceMs    int64   `json:"turn_check_silence_ms"`
+	MaximumTurnSilenceMs  int64   `json:"maximum_turn_silence_ms"`
+	// ServiceTier is default_service_tier for the replay's session.
+	ServiceTier string `json:"service_tier"`
 }
 
 // InsertReplayConfiguration stores a configuration and gives it its id.
@@ -144,25 +151,29 @@ func (s *Store) InsertReplayConfiguration(configuration ReplayConfiguration) (Re
 	configuration.ConfigurationID = fmt.Sprintf("configuration_%06d", next)
 	if _, err := transaction.Exec(`INSERT INTO replay_configurations (sequence, configuration_id, name, detector, endpoint_silence_ms, transcriber, dispatch,
 		instance_id, model, effort, working_directory, prompt_variant, warm_session, max_budget_usd, created_at_ms,
-		high_pass_cutoff_hz, minimum_segment_mean_speech_probability) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		high_pass_cutoff_hz, minimum_segment_mean_speech_probability, turn_complete_threshold, turn_check_silence_ms, maximum_turn_silence_ms, service_tier)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		next, configuration.ConfigurationID, configuration.Name, configuration.Detector, configuration.EndpointSilenceMs, configuration.Transcriber,
 		configuration.Dispatch, configuration.InstanceID, configuration.Model, configuration.Effort, configuration.WorkingDirectory,
 		configuration.PromptVariant, configuration.WarmSession, configuration.MaxBudgetUSD, configuration.CreatedAtMs,
-		configuration.HighPassCutoffHertz, configuration.MinimumSegmentMeanSpeechProbability); err != nil {
+		configuration.HighPassCutoffHertz, configuration.MinimumSegmentMeanSpeechProbability,
+		configuration.TurnCompleteThreshold, configuration.TurnCheckSilenceMs, configuration.MaximumTurnSilenceMs, configuration.ServiceTier); err != nil {
 		return ReplayConfiguration{}, err
 	}
 	return configuration, transaction.Commit()
 }
 
 const replayConfigurationColumns = `configuration_id, name, detector, endpoint_silence_ms, transcriber, dispatch, instance_id, model, effort,
-	working_directory, prompt_variant, warm_session, max_budget_usd, created_at_ms, high_pass_cutoff_hz, minimum_segment_mean_speech_probability`
+	working_directory, prompt_variant, warm_session, max_budget_usd, created_at_ms, high_pass_cutoff_hz, minimum_segment_mean_speech_probability,
+	turn_complete_threshold, turn_check_silence_ms, maximum_turn_silence_ms, service_tier`
 
 func scanReplayConfiguration(row rowScanner) (ReplayConfiguration, error) {
 	var configuration ReplayConfiguration
 	err := row.Scan(&configuration.ConfigurationID, &configuration.Name, &configuration.Detector, &configuration.EndpointSilenceMs,
 		&configuration.Transcriber, &configuration.Dispatch, &configuration.InstanceID, &configuration.Model, &configuration.Effort,
 		&configuration.WorkingDirectory, &configuration.PromptVariant, &configuration.WarmSession, &configuration.MaxBudgetUSD, &configuration.CreatedAtMs,
-		&configuration.HighPassCutoffHertz, &configuration.MinimumSegmentMeanSpeechProbability)
+		&configuration.HighPassCutoffHertz, &configuration.MinimumSegmentMeanSpeechProbability,
+		&configuration.TurnCompleteThreshold, &configuration.TurnCheckSilenceMs, &configuration.MaximumTurnSilenceMs, &configuration.ServiceTier)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReplayConfiguration{}, ErrNotFound
 	}

@@ -305,7 +305,7 @@ func TestStreamOffsetsRepeatsGapsAndStopReasons(t *testing.T) {
 }
 
 func TestEndpointerDropsATickAndFinishesOpenSpeechAtTheEndOfTheAudio(t *testing.T) {
-	e := newEndpointer(512, 320*time.Millisecond)
+	e := newEndpointer(512)
 	window := 0
 	feed := func(probability float64, count int) []endpointerEvent {
 		var events []endpointerEvent
@@ -324,6 +324,9 @@ func TestEndpointerDropsATickAndFinishesOpenSpeechAtTheEndOfTheAudio(t *testing.
 		if event.SegmentEnded {
 			t.Fatal("a 2-window tick ended as a segment")
 		}
+	}
+	if event := e.close(endpointerEvent{}); event.SegmentEnded || e.speechInProgress() {
+		t.Fatalf("closing a 2-window tick = %+v, want it dropped", event)
 	}
 	feed(0.9, 30)
 	finished := e.finish(window*512 + 100)

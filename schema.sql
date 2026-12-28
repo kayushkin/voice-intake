@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS utterances (
     confirmation_text            TEXT NOT NULL DEFAULT '',
     confirmation_expires_at_ms   INTEGER,
     confirmation_resolved_at_ms  INTEGER,
+    -- 'quick', or 'ultra' for the strongest model and effort set for it.
+    depth                        TEXT NOT NULL DEFAULT 'quick',
     UNIQUE (principal_id, client_utterance_id)
 );
 
@@ -88,6 +90,11 @@ CREATE TABLE IF NOT EXISTS segments (
     mean_speech_probability      REAL,
     voiced_ms                    INTEGER,
     dropped_reason               TEXT NOT NULL DEFAULT '',
+    -- 'stream' segments: what ended the segment ('detector', 'silence' or
+    -- 'stop'), and the turn detector's last probability that the speaker had
+    -- finished, NULL when it did not answer.
+    turn_end                     TEXT NOT NULL DEFAULT '',
+    turn_complete_probability    REAL,
     PRIMARY KEY (utterance_id, segment_index)
 );
 
@@ -112,7 +119,13 @@ CREATE TABLE IF NOT EXISTS utterance_sessions (
     error                        TEXT NOT NULL DEFAULT '',
     working_directory            TEXT NOT NULL DEFAULT '',
     reply_text                   TEXT NOT NULL DEFAULT '',
-    turn_cost_usd                REAL
+    turn_cost_usd                REAL,
+    -- When the first words of the reply arrived, as a stream delta or a
+    -- text block, whichever came first. A Codex session sends no block, so
+    -- first_block_at_ms is NULL for it.
+    first_text_at_ms             INTEGER,
+    -- The provider's speed tier asked for; empty for its default.
+    service_tier                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS utterance_sessions_by_utterance ON utterance_sessions(utterance_id);
 
@@ -157,7 +170,8 @@ CREATE TABLE IF NOT EXISTS pooled_sessions (
     taken_at_ms                  INTEGER,
     taken_by_utterance_id        TEXT NOT NULL DEFAULT '',
     released_at_ms               INTEGER,
-    release_reason               TEXT NOT NULL DEFAULT ''
+    release_reason               TEXT NOT NULL DEFAULT '',
+    service_tier                 TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS stored_settings (
@@ -199,7 +213,12 @@ CREATE TABLE IF NOT EXISTS replay_configurations (
     created_at_ms                INTEGER NOT NULL,
     -- 0: no high-pass filter, and every segment transcribed.
     high_pass_cutoff_hz          INTEGER NOT NULL DEFAULT 0,
-    minimum_segment_mean_speech_probability REAL NOT NULL DEFAULT 0
+    minimum_segment_mean_speech_probability REAL NOT NULL DEFAULT 0,
+    -- 0: the turn detector is not asked.
+    turn_complete_threshold      REAL NOT NULL DEFAULT 0,
+    turn_check_silence_ms        INTEGER NOT NULL DEFAULT 0,
+    maximum_turn_silence_ms      INTEGER NOT NULL DEFAULT 0,
+    service_tier                 TEXT NOT NULL DEFAULT ''
 );
 
 -- One replay: a recording or a text run once under a configuration.
@@ -232,6 +251,18 @@ CREATE TABLE IF NOT EXISTS app_releases (
     published_at_ms  INTEGER NOT NULL
 );
 
+-- The watch app's published builds, as app_releases is for the phone's.
+-- Version codes count separately.
+CREATE TABLE IF NOT EXISTS watch_app_releases (
+    version_code     INTEGER PRIMARY KEY,
+    version_name     TEXT NOT NULL,
+    commit_sha       TEXT NOT NULL,
+    sha256           TEXT NOT NULL,
+    size_bytes       INTEGER NOT NULL,
+    filename         TEXT NOT NULL,
+    published_at_ms  INTEGER NOT NULL
+);
+
 -- A later message sent into an utterance's one session: a segment spoken
 -- after the first, or the words the person sent anyway after the addressee
 -- check withheld them. The session's own row keeps the first message and its
@@ -249,7 +280,8 @@ CREATE TABLE IF NOT EXISTS session_follow_ups (
     result_at_ms                 INTEGER,
     reply_text                   TEXT NOT NULL DEFAULT '',
     turn_cost_usd                REAL,
-    error                        TEXT NOT NULL DEFAULT ''
+    error                        TEXT NOT NULL DEFAULT '',
+    first_text_at_ms             INTEGER
 );
 CREATE INDEX IF NOT EXISTS session_follow_ups_by_utterance ON session_follow_ups(utterance_id);
 

@@ -112,32 +112,29 @@ type endpointerEvent struct {
 	EndSample    int
 }
 
-// endpointer turns window probabilities into speech segments. With
-// silenceWindows zero it never ends a segment on a pause: the caller ends
-// it (long mode, manual strategy).
+// endpointer turns window probabilities into speech segments. It opens a
+// segment at the first speech and never ends one by itself: the caller reads
+// pause and closes it (considerPause), or finishes it when the microphone
+// stops.
 type endpointer struct {
 	windowSamples   int
-	silenceWindows  int
 	minimumWindows  int
 	hearing         bool
 	open            bool
 	startWindow     int
 	lastSpeechIndex int
-	everHeard       bool
+	lastWindow      int
 }
 
-func newEndpointer(windowSamples int, silence time.Duration) *endpointer {
+func newEndpointer(windowSamples int) *endpointer {
 	windowMs := float64(windowSamples) * 1000 / segmentAudioSampleRate
-	silenceWindows := 0
-	if silence > 0 {
-		silenceWindows = int(float64(silence.Milliseconds())/windowMs + 0.999)
-	}
-	return &endpointer{windowSamples: windowSamples, silenceWindows: silenceWindows, minimumWindows: int(minimumSpeechMs/windowMs + 0.999)}
+	return &endpointer{windowSamples: windowSamples, minimumWindows: int(minimumSpeechMs/windowMs + 0.999)}
 }
 
 // feed scores one window, numbered from 0 at the start of the stream.
 func (e *endpointer) feed(window int, probability float64) endpointerEvent {
 	var event endpointerEvent
+	e.lastWindow = window
 	switch {
 	case probability >= speechStartProbability || (e.hearing && probability >= speechContinueProbability):
 		if !e.open {
@@ -154,12 +151,25 @@ func (e *endpointer) feed(window int, probability float64) endpointerEvent {
 			e.hearing = false
 			event.HearingChanged, event.Hearing = true, false
 		}
-		if e.open && e.silenceWindows > 0 && window-e.lastSpeechIndex >= e.silenceWindows {
-			event = e.close(event)
-		}
 	}
 	return event
 }
+
+// pause describes the silence now running inside an open segment: where the
+// segment starts, where its speech last ended and how long ago that was in
+// audio time. ok is false while speech is heard and when no segment is open.
+func (e *endpointer) pause() (startSample, speechEndSample int, silence time.Duration, ok bool) {
+	if !e.open || e.hearing {
+		return 0, 0, 0, false
+	}
+	silentSamples := (e.lastWindow - e.lastSpeechIndex) * e.windowSamples
+	return e.startWindow * e.windowSamples, (e.lastSpeechIndex + 1) * e.windowSamples,
+		time.Duration(silentSamples) * time.Second / segmentAudioSampleRate, true
+}
+
+// longEnough reports whether the open segment holds enough speech to be
+// kept.
+func (e *endpointer) longEnough() bool { return e.lastSpeechIndex+1-e.startWindow >= e.minimumWindows }
 
 // close ends the open segment at the end of its last speech window. A
 // segment shorter than minimumSpeechMs is dropped and reports no end.
@@ -168,10 +178,9 @@ func (e *endpointer) close(event endpointerEvent) endpointerEvent {
 		return event
 	}
 	e.open = false
-	if e.lastSpeechIndex+1-e.startWindow < e.minimumWindows {
+	if !e.longEnough() {
 		return event
 	}
-	e.everHeard = true
 	event.SegmentEnded = true
 	event.StartSample = e.startWindow * e.windowSamples
 	event.EndSample = (e.lastSpeechIndex + 1) * e.windowSamples

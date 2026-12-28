@@ -41,6 +41,10 @@ type fakeBridge struct {
 	// interruptEndDelay is how long an interrupted turn takes to end.
 	interruptEndDelay time.Duration
 
+	// deltasOnly makes a turn write its reply as stream deltas and a
+	// result, with no block, as a Codex session does.
+	deltasOnly bool
+
 	// The person's own sessions and open signals, for target tests.
 	sessionOwners map[string]string
 	openSignals   []bridgeSignal
@@ -87,6 +91,18 @@ func fakeEvent(eventType, sessionID, messageID, text string) BridgeEvent {
 	return BridgeEvent{Type: eventType, Data: data}
 }
 
+// fakeDelta is a stream event: words of a reply, or of its thinking, as they
+// are written.
+func fakeDelta(sessionID, messageID, deltaType, text string) BridgeEvent {
+	delta := map[string]any{"index": 0, "type": deltaType, "text": text}
+	if deltaType == "thinking_delta" {
+		delta = map[string]any{"index": 0, "type": deltaType, "thinking": text}
+	}
+	data, _ := json.Marshal(map[string]any{"type": "stream", "bridge_session_id": sessionID, "message_id": messageID,
+		"stream": map[string]any{"message_id": messageID, "delta": delta}})
+	return BridgeEvent{Type: "stream", Data: data}
+}
+
 // SendMessage answers as the bridge does: its own echo of the message at
 // once, the harness's echo after it, a block, and after resultWait the
 // result, unless the turn was interrupted first.
@@ -102,7 +118,16 @@ func (b *fakeBridge) SendMessage(ctx context.Context, sessionID, text string) er
 	go func() {
 		events <- fakeEvent("user_message", sessionID, "", text)
 		events <- fakeEvent("user_message", sessionID, "", text)
-		events <- fakeEvent("block", sessionID, messageID, "")
+		b.mutex.Lock()
+		deltasOnly := b.deltasOnly
+		b.mutex.Unlock()
+		if deltasOnly {
+			events <- fakeDelta(sessionID, messageID, "thinking_delta", "let me see")
+			events <- fakeDelta(sessionID, messageID, "text_delta", "answer ")
+			events <- fakeDelta(sessionID, messageID, "text_delta", "to "+text)
+		} else {
+			events <- fakeEvent("block", sessionID, messageID, "")
+		}
 		time.Sleep(wait)
 		b.mutex.Lock()
 		interrupted := b.interruptedTurns[sessionID] >= turn
@@ -345,6 +370,8 @@ type harness struct {
 	store    *Store
 	server   *httptest.Server
 	detector *fakeDetector
+	// dispatcher lets a test set the turn detector.
+	dispatcher *Dispatcher
 }
 
 func newHarness(t *testing.T, environment map[string]string) *harness {
@@ -398,7 +425,7 @@ func newHarnessWithTranscribers(t *testing.T, environment map[string]string, ext
 	registry.OnChange(func(string) { pool.Resync(context.Background()) })
 	httpServer := httptest.NewServer(server.Handler())
 	t.Cleanup(httpServer.Close)
-	return &harness{t: t, bridge: bridge, judge: judge, pool: pool, store: store, server: httpServer, detector: detector}
+	return &harness{t: t, bridge: bridge, judge: judge, pool: pool, store: store, server: httpServer, detector: detector, dispatcher: dispatcher}
 }
 
 func (h *harness) call(method, path string, body any, principalID string) (int, map[string]any) {

@@ -59,7 +59,7 @@ time with it. Both values are stored.
 ### Events
 
 `GET …/events` sends the utterance's whole history first and then live events,
-until the utterance is final and its session has finished its turn, or five
+until the utterance is final and its session has finished its turn, or fifty
 minutes pass. `done` is never sent while a streamed recording still runs. A comment line every 15 seconds keeps proxies from closing a
 quiet stream; the answer carries `X-Accel-Buffering: no`.
 
@@ -71,15 +71,33 @@ quiet stream; the answer carries `X-Accel-Buffering: no`.
 - `event: error` `{"message"}`, when a session could not be started, sent to or stopped (an addition: see *Contract changes*)
 - `event: done` `{}`
 - `event: awaiting_confirmation` `{"text","expires_at_ms"}` when the words are held for the person to confirm, and `event: confirmation_ended` `{"state":"confirmed|cancelled|expired"}` when that ends (additions: see *Confirmation*)
-- Streaming utterances also get `event: hearing` `{"speech"}` when the detector starts or stops hearing speech, `event: transcript` `{"index","text"}` once a segment is transcribed, and `event: stop_recording` `{"reason":"continuation_window_closed|max_duration|no_speech|segment_limit|not_for_assistant"}`, sent once.
+- Streaming utterances also get `event: hearing` `{"speech"}` when the detector starts or stops hearing speech, `event: partial_transcript` `{"index","text"}` with the words so far, `event: transcript` `{"index","text","turn_end","turn_complete_probability"}` once a segment is transcribed, and `event: stop_recording` `{"reason":"continuation_window_closed|max_duration|no_speech|segment_limit|not_for_assistant"}`, sent once.
 
 ## Streaming: the server ends the segments
 
 An utterance made with `"audio_streaming":true,"audio_format":"pcm_s16le_16000_mono"` sends its sound as it is recorded, and this service cuts it into segments. Byte 0 of the stream is `speech_started_at_ms`. Each chunk is scored by speech-server's Silero voice activity detector (`VOICE_INTAKE_SPEECH_DETECTION_URL`), 32 ms windows with the LSTM state kept across chunks; the endpointer in `speech_detection.go` hears speech from a window scoring 0.5, keeps hearing it down to 0.35, and ends a segment when silence has lasted `endpoint_silence_ms` (`eager_silence_ms` under the eager strategy). Speech shorter than 200 ms — a click, the phone's start tick — is dropped. Before the detector hears a chunk it passes a second-order high-pass filter at `high_pass_cutoff_hz` (0: none), which cuts the rumble of wind and of the phone being handled; the segment is cut from the filtered audio, and the recording shared into sessions is the audio as sent. A posted segment's audio passes the same filter before it is transcribed. A segment whose mean speech probability, over its windows from the first heard as speech to the last, is below `minimum_segment_mean_speech_probability` (0: none) is noise the detector half-heard: it is stored with no words, `mean_speech_probability`, `voiced_ms` and a `dropped_reason`, is not transcribed, and holds its index like any segment with no words; its `transcript` event carries `dropped_reason`. Every streamed segment records its `mean_speech_probability` and `voiced_ms`. A segment is cut with 200 ms either side, transcribed by the `transcriber` setting's service, stored with source `stream`, and dispatched like any other. Long mode and the manual strategy end no segment on a pause: the speech is one segment, cut at `stop`. `stop_recording` is sent when `maximum_recording_ms` of audio has arrived, when `no_speech_timeout_ms` has passed with no speech, (quick mode) when `continuation_window_ms` has passed since the last segment's speech ended, (quick mode) when the recording has cut `maximum_quick_segments` segments (`segment_limit`), or when the addressee check judged the words were not meant for the assistant (`not_for_assistant`). A segment too weakly heard to transcribe counts as no speech for all of these: noise at every pause neither keeps the window open, nor stops `no_speech`, nor counts toward the limit. **A streamed recording ends only by its stop**: the continuation window is the stream's own, in audio time, and nothing becomes final, and `done` is not sent, while the microphone is open. (Until 2026-11-25 the dispatcher ran a window of its own in real time; on `utterance_000375` it sent `done` first, the `stop_recording` that followed was dropped, and the phone recorded for three minutes.) A phone that does not post `stop` within 10 seconds of `stop_recording`, or that sends no audio for 20 seconds, has its stream ended from this side, with `stop_reason` `stop_recording_unanswered` or `audio_stopped_arriving` and an `error` event; audio after that is 409. At `stop` an open segment ends at the end of the audio received; once every segment is transcribed the recording is shared into the session as `utterance_NNNNNN.wav` and the utterance becomes final. A failed transcription in a stream stores the segment with no words, so later segments are not held up.
 
+### When a segment ends: the turn detector
+
+Silence alone is a poor sign that someone has finished: 500 ms cuts a person
+off who is thinking, and makes everyone else wait. With
+`VOICE_INTAKE_TURN_DETECTION_URL` set, a pause under the endpoint strategies
+goes like this (`turn_detection.go`):
+
+- After `turn_check_silence_ms` (200) of silence two things start at once: the turn detector, a small model that listens to the last 8 seconds for whether the voice sounds finished, and the transcription of the speech so far.
+- A probability of `turn_complete_threshold` or more ends the segment there and then, if the person is still silent, and the words are already on their way: `turn_end` `detector`.
+- Below it the person is thinking. The detector is asked again after each further 200 ms, and only `maximum_turn_silence_ms` (1200) ends the segment: `turn_end` `silence`.
+- Until it has answered once, and whenever it fails, the plain rule holds: `endpoint_silence_ms` of silence ends the segment. A failure is logged once per recording and is no error for the phone.
+- If the person speaks on, the words transcribed at the pause go out as a `partial_transcript`, and the segment goes on.
+
+While a person speaks, `partial_transcript_interval_ms` of audio at a time,
+everything said so far in the segment (its last 30 seconds) is transcribed
+again and sent as `partial_transcript`. One runs at a time, and each waits at
+least four times as long as the last one took.
+
 ## Replays
 
-A replay runs a stored recording through the streaming path at the pace it was spoken, in 200 ms chunks, or sends a stored text, under a named **configuration**: detector and `endpoint_silence_ms`, `transcriber`, `dispatch` (`session`, `oneshot` — one `POST /instances/{id}/oneshot` call with no tools — or `none`), `instance_id`, `model`, `effort`, `working_directory` and the `prompt_variant` it stands for, `warm_session` (start the session first and give it 15 s, as the pool would) and `max_budget_usd` (required for sessions). The replay stops as the phone would: on `stop_recording`, or with reason `user` where the recording ends. Its sessions are stopped and archived once their turn is over. A recording's true speech end, from word times, is what `endpoint_delay` is measured against. `GET /api/voice/latency?group_by=configuration` reports per configuration the medians of `endpoint_delay`, `detected_speech_end_error`, `transcription`, `speech_end_to_transcribed`, `dispatched_to_first_block`, `dispatched_to_result`, `speech_end_to_first_block` and `speech_end_to_result` (speech end is the true end for a recording and the send for a text), the mean word accuracy against the expected text (spoken numbers read as digits), and the sum of the turns' reported cost.
+A replay runs a stored recording through the streaming path at the pace it was spoken, in 200 ms chunks, or sends a stored text, under a named **configuration**: detector and `endpoint_silence_ms`, `transcriber`, `dispatch` (`session`, `oneshot` — one `POST /instances/{id}/oneshot` call with no tools — or `none`), `instance_id`, `model`, `effort`, `working_directory` and the `prompt_variant` it stands for, `service_tier`, the turn detector's `turn_complete_threshold` (0: not asked), `turn_check_silence_ms` and `maximum_turn_silence_ms`, `warm_session` (start the session first and give it 15 s, as the pool would) and `max_budget_usd` (required for sessions). The replay stops as the phone would: on `stop_recording`, or with reason `user` where the recording ends. Its sessions are stopped and archived once their turn is over. A recording's true speech end, from word times, is what `endpoint_delay` is measured against. `GET /api/voice/latency?group_by=configuration` reports per configuration the medians of `endpoint_delay`, `detected_speech_end_error`, `transcription`, `speech_end_to_transcribed`, `dispatched_to_first_block`, `dispatched_to_result`, `speech_end_to_first_block` and `speech_end_to_result` (speech end is the true end for a recording and the send for a text), the mean word accuracy against the expected text (spoken numbers read as digits), and the sum of the turns' reported cost.
 
 ## How segments are dispatched
 
@@ -170,11 +188,21 @@ session nobody has spoken to for 15 minutes, so after any quiet spell the
 waiting session is dead: **when a recording starts** the pool asks the
 bridge for each waiting session's state, gives up the dead ones and starts
 their replacements, so a new session is warming while the person is still
-speaking. (Until 2026-11-25 the dead one was found only when the first
+speaking. The same check runs every `VOICE_INTAKE_POOL_CHECK_INTERVAL_SECONDS`
+(60), so that the replacement has usually finished starting before anyone
+speaks. (Until 2026-11-25 the dead one was found only when the first
 segment came for it, and that segment's session started from nothing.) Each session row
 records whether it was pooled and the state the pooled session was in, so
 pooled and fresh sessions can be compared. Changing a setting the pool
 depends on gives up the waiting sessions that no longer match.
+
+## Ultra
+
+A question sent with `depth` `ultra`, or whose words begin or end with "ultra"
+or say "ultra mode", starts a session with `ultra_instance_id`, `ultra_model`
+and `ultra_effort` instead of the defaults. It never comes from the pool. The
+answer may take minutes: the utterance follows its turn for up to 45 minutes
+instead of five.
 
 ## Transcription
 
@@ -193,17 +221,24 @@ such as `[BLANK_AUDIO]`. A failed transcription is written to the
 utterance's errors and sent as `event: error`, and stores no segment, so the
 phone may send the same index again.
 
+With `backup_transcriber` set, live speech that `transcriber` has failed to
+transcribe, or has not transcribed within `backup_transcriber_delay_ms`, is
+sent to the backup as well, and the first answer is used. The segment's
+`transcriber` names the one that answered, and each time the backup is asked is
+a log line. Partial transcripts and posted segment audio never use the backup.
+
 ## Timings and latency
 
 All times are milliseconds since the epoch, server clock. Per utterance:
 speech start, received, finished, finalized, canceled. Per segment: speech
 end, received, and for audio segments transcription started and ended
 (`transcription_ms` is the difference). Per session: dispatch started, dispatched (the send returned),
-first `block` event, `result` event, stopped. `GET /api/voice/latency?group_by=strategy|pooled|trigger|source` groups
+first words of the reply (`first_text_at_ms`: the first text delta of a
+`stream` event, or the first text block), first `block` event, `result` event, stopped. `GET /api/voice/latency?group_by=strategy|pooled|trigger|source` groups
 every dispatched session's first turn and reports, per group, the median of
 `speech_end_to_received`, `transcription`, `speech_end_to_transcribed`, `received_to_dispatched`, `speech_end_to_dispatched`,
-`dispatched_to_first_block`, `dispatched_to_result`, `speech_end_to_first_block`
-and `speech_end_to_result`, each measured from the speech end of the last
+`dispatched_to_first_block`, `dispatched_to_first_text`, `dispatched_to_result`, `speech_end_to_first_block`,
+`speech_end_to_first_text` and `speech_end_to_result`, each measured from the speech end of the last
 segment the session's text holds, with the number of samples behind each.
 
 ## Settings
@@ -250,6 +285,27 @@ instance's directory), `VOICE_INTAKE_RAISED_EFFORT` (high), and
 `LLMBRIDGE_SERVICE_TOKEN` (required). A set `VOICE_INTAKE_` variable that is
 not declared stops the start.
 
+### Settings added for turn taking, speed and ultra
+
+| Key | Default | Variable |
+|-----|---------|----------|
+| `turn_complete_threshold` | 0.5 (0: do not ask the turn detector) | `VOICE_INTAKE_TURN_COMPLETE_THRESHOLD` |
+| `turn_check_silence_ms` | 200 | `VOICE_INTAKE_TURN_CHECK_SILENCE_MS` |
+| `maximum_turn_silence_ms` | 1200 | `VOICE_INTAKE_MAXIMUM_TURN_SILENCE_MS` |
+| `partial_transcript_interval_ms` | 0: never | `VOICE_INTAKE_PARTIAL_TRANSCRIPT_INTERVAL_MS` |
+| `backup_transcriber` | empty: none | `VOICE_INTAKE_BACKUP_TRANSCRIBER` |
+| `backup_transcriber_delay_ms` | 500 | `VOICE_INTAKE_BACKUP_TRANSCRIBER_DELAY_MS` |
+| `default_service_tier` | empty: the provider's own | `VOICE_INTAKE_DEFAULT_SERVICE_TIER` |
+| `ultra_instance_id` | empty: `instance_id` | `VOICE_INTAKE_ULTRA_INSTANCE_ID` |
+| `ultra_model` | empty: `default_model` | `VOICE_INTAKE_ULTRA_MODEL` |
+| `ultra_effort` | ultra | `VOICE_INTAKE_ULTRA_EFFORT` |
+
+These are stored and changed like the ones above, and checked with the same
+owners. Read only from the environment: `VOICE_INTAKE_TURN_DETECTION_URL` (a
+speech-server with a turn model; empty: segments end by silence alone) and
+`VOICE_INTAKE_POOL_CHECK_INTERVAL_SECONDS` (60; 0 checks the waiting sessions
+only when a recording starts).
+
 ## Host setup
 
 The unit file sets only the listen address. Put the rest in a host-local
@@ -272,7 +328,28 @@ Its routes: `POST /inference` (whisper-server's form; answers `text`, `words`
 with `start_ms`/`end_ms`, `transcription_ms`), `POST /vad/streams/{id}` (raw
 PCM in, `{"window_samples","first_window","probabilities"}` out, state kept per
 stream; a new stream's state is cleared, or two streams score the same audio
-differently), `DELETE /vad/streams/{id}`, `GET /health`, `GET /settings`. The prompt every voice session reads is the project prompt
+differently), `DELETE /vad/streams/{id}`, `POST /turn` (raw PCM of a turn and the silence
+after it in, `{"turn_complete_probability","inference_ms"}` out; 503 without a
+turn model), `GET /health` (with `built_revision`, set only on a binary built
+from a sent copy of the source), `GET /settings`.
+
+The turn model is pipecat's Smart Turn v3 (`smart-turn-v3.2-cpu.onnx`, BSD-2),
+run by ONNX Runtime 1.31 or later: set `SPEECH_SERVER_TURN_MODEL` and
+`SPEECH_SERVER_ONNX_RUNTIME_LIBRARY` (the path of `libonnxruntime.so`) in the
+drop-in. `SPEECH_SERVER_USE_GPU=true` runs Parakeet on a graphics card, with a
+whisper.cpp built for it (`-DGGML_CUDA=ON`).
+
+A second speech-server may run on a machine with a graphics card. Give each
+host's service a port of its own on loopback, carry that port here with ssh,
+name both in `VOICE_INTAKE_TRANSCRIBERS`, and set the far one as
+`VOICE_INTAKE_TRANSCRIBER` and the near one as
+`VOICE_INTAKE_BACKUP_TRANSCRIBER`. `deploy.sh` keeps the far one at the
+deployed commit when `~/.config/speech-server/remote.env` sets
+`SPEECH_SERVER_REMOTE_HOST` (an ssh destination) and
+`SPEECH_SERVER_REMOTE_DIRECTORY` (a folder there, with a `build.env` of its
+own); a far machine that cannot be reached is a warning, not a failed deploy.
+
+The prompt every voice session reads is the project prompt
 collection rooted at `VOICE_INTAKE_SESSION_WORKING_DIR`, kept in agent-store
 like any other prompt; Claude Code reads its rendered `CLAUDE.md` because the
 session starts there.
@@ -282,6 +359,10 @@ Sessions are created with type `interactive`, purpose `voice` and origin
 the bridge stores it and logs a taxonomy notice on each create.
 
 ## Phone app releases
+
+The watch app's releases go through the same routes with `?application=watch`
+(left out, `phone`), are kept in a table of their own, and count their version
+codes separately.
 
 voice-intake serves the phone app's own updates. A build machine on this host
 publishes each signed APK with `POST /admin/app/releases`, which keeps the file
@@ -311,6 +392,21 @@ unit, restarts the user unit, smoke-checks the routes and the loopback bind,
 and records the deploy.
 
 ## Contract changes
+
+**Contract v3 (2026-12-28)**, additions only:
+
+- `trigger` takes `dash` (the web chat's microphone) and `watch`.
+- `target` takes `{"kind":"transcript_only"}`: the words come back as events and go to no session; no session is taken from the pool and no addressee check runs. In mode `long` it is dictation: each thought is its own segment, and only the person's stop, `no_speech` or `max_duration` ends it. `confirm_before_send` true is 400.
+- `POST /api/voice/utterances` takes an optional `depth`, `quick` (the default) or `ultra`, returned on each utterance. `ultra` runs on `ultra_instance_id`, `ultra_model` and `ultra_effort`; it is for target `pool` only. Words that begin or end with "ultra", or say "ultra mode", ask for the same. An ultra question may take up to 45 minutes, and `/events` stays open for it.
+- `event: partial_transcript` `{"index","text"}`: the words so far of speech still going on. Each replaces the last, `transcript` replaces them all, and a late subscriber never gets them. Sent only where `partial_transcript_interval_ms` is set, and at a pause the person spoke on from.
+- `event: transcript` carries `turn_end` (`detector`, `silence` or `stop`) and `turn_complete_probability` (null when the turn detector did not answer), and so does each streamed segment.
+- `event: session_event` has always passed on `stream` events, the reply as it is written; Codex sessions send only those and the final `result`, no `block`. Each session and follow-up now carries `first_text_at_ms`, when the first words of its reply came, and `GET /api/voice/latency` the medians `dispatched_to_first_text` and `speech_end_to_first_text`.
+- Each session carries `service_tier`; a segment's `transcriber` names the service that answered, which may be the backup.
+- The release routes take `?application=phone|watch`, `phone` when left out. Version codes count separately.
+- A replay configuration takes `turn_complete_threshold`, `turn_check_silence_ms`, `maximum_turn_silence_ms` and `service_tier`.
+- `GET /api/voice/settings` carries the ten settings of *Settings added for turn taking, speed and ultra*.
+
+**Before that:**
 
 The phone-facing contract is unchanged except for these additions, none of
 which a client that ignores unknown fields and events has to handle:

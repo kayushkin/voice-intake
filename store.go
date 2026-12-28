@@ -96,6 +96,17 @@ var columnsAddedAfterTheFirstSchema = []struct{ table, column, definition string
 	{"replay_configurations", "minimum_segment_mean_speech_probability", "REAL NOT NULL DEFAULT 0"},
 	{"utterances", "trigger_detail", "TEXT NOT NULL DEFAULT ''"},
 	{"utterances", "confirmation_reason", "TEXT NOT NULL DEFAULT ''"},
+	{"utterances", "depth", "TEXT NOT NULL DEFAULT 'quick'"},
+	{"segments", "turn_end", "TEXT NOT NULL DEFAULT ''"},
+	{"segments", "turn_complete_probability", "REAL"},
+	{"utterance_sessions", "first_text_at_ms", "INTEGER"},
+	{"utterance_sessions", "service_tier", "TEXT NOT NULL DEFAULT ''"},
+	{"session_follow_ups", "first_text_at_ms", "INTEGER"},
+	{"pooled_sessions", "service_tier", "TEXT NOT NULL DEFAULT ''"},
+	{"replay_configurations", "turn_complete_threshold", "REAL NOT NULL DEFAULT 0"},
+	{"replay_configurations", "turn_check_silence_ms", "INTEGER NOT NULL DEFAULT 0"},
+	{"replay_configurations", "maximum_turn_silence_ms", "INTEGER NOT NULL DEFAULT 0"},
+	{"replay_configurations", "service_tier", "TEXT NOT NULL DEFAULT ''"},
 }
 
 func addMissingColumns(db *sql.DB) error {
@@ -183,6 +194,8 @@ type Utterance struct {
 	ReplayID                string   `json:"replay_id"`
 	// Target is where the words go; kind pool when the phone named none.
 	Target UtteranceTarget `json:"target"`
+	// Depth is DepthQuick, or DepthUltra for the strongest model and effort.
+	Depth string `json:"depth"`
 	// ConfirmBeforeSend holds the joined words for the person to confirm
 	// before anything is sent (targets session, signal and new_session).
 	// ConfirmationState is empty until words are held, then awaiting, and
@@ -243,6 +256,11 @@ type Segment struct {
 	MeanSpeechProbability *float64 `json:"mean_speech_probability,omitempty"`
 	VoicedMs              *int64   `json:"voiced_ms,omitempty"`
 	DroppedReason         string   `json:"dropped_reason,omitempty"`
+	// TurnEnd is what ended a streamed segment, and TurnCompleteProbability
+	// the turn detector's last word on whether the speaker had finished, nil
+	// when it did not answer.
+	TurnEnd                 string   `json:"turn_end,omitempty"`
+	TurnCompleteProbability *float64 `json:"turn_complete_probability,omitempty"`
 }
 
 // Where a segment's text came from.
@@ -278,6 +296,7 @@ type UtteranceSession struct {
 	DispatchStartedAtMs int64    `json:"dispatch_started_at_ms"`
 	DispatchedAtMs      *int64   `json:"dispatched_at_ms"`
 	FirstBlockAtMs      *int64   `json:"first_block_at_ms"`
+	FirstTextAtMs       *int64   `json:"first_text_at_ms"`
 	ResultAtMs          *int64   `json:"result_at_ms"`
 	StoppedAtMs         *int64   `json:"stopped_at_ms"`
 	StopReason          string   `json:"stop_reason"`
@@ -285,6 +304,7 @@ type UtteranceSession struct {
 	WorkingDirectory    string   `json:"working_directory"`
 	ReplyText           string   `json:"reply_text"`
 	TurnCostUSD         *float64 `json:"turn_cost_usd"`
+	ServiceTier         string   `json:"service_tier"`
 	// FollowUps are the later messages sent into the session, in order.
 	// The fields above describe the first message and its turn.
 	FollowUps []SessionFollowUp `json:"follow_ups"`
@@ -302,6 +322,7 @@ type SessionFollowUp struct {
 	InterruptedReply bool     `json:"interrupted_reply"`
 	SentAtMs         int64    `json:"sent_at_ms"`
 	FirstBlockAtMs   *int64   `json:"first_block_at_ms"`
+	FirstTextAtMs    *int64   `json:"first_text_at_ms"`
 	ResultAtMs       *int64   `json:"result_at_ms"`
 	ReplyText        string   `json:"reply_text"`
 	TurnCostUSD      *float64 `json:"turn_cost_usd"`
@@ -353,7 +374,7 @@ const utteranceColumns = `utterance_id, client_utterance_id, principal_id, mode,
 	stopped_at_client_ms, stopped_at_ms, stop_reason, replay_id,
 	target_kind, target_session_id, target_signal_id,
 	confirm_before_send, confirmation_state, confirmation_text, confirmation_expires_at_ms, confirmation_resolved_at_ms,
-	trigger_detail, confirmation_reason`
+	trigger_detail, confirmation_reason, depth`
 
 type rowScanner interface {
 	Scan(destination ...any) error
@@ -371,7 +392,7 @@ func scanUtterance(row rowScanner) (Utterance, error) {
 		&utterance.StoppedAtClientMs, &utterance.StoppedAtMs, &utterance.StopReason, &utterance.ReplayID,
 		&utterance.Target.Kind, &utterance.Target.SessionID, &utterance.Target.SignalID,
 		&utterance.ConfirmBeforeSend, &utterance.ConfirmationState, &utterance.ConfirmationText, &utterance.ConfirmationExpiresAtMs, &utterance.ConfirmationResolvedAtMs,
-		&utterance.TriggerDetail, &utterance.ConfirmationReason)
+		&utterance.TriggerDetail, &utterance.ConfirmationReason, &utterance.Depth)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Utterance{}, ErrNotFound
 	}
@@ -409,13 +430,16 @@ func (s *Store) CreateUtterance(utterance Utterance) (Utterance, bool, error) {
 	if utterance.Target.Kind == "" {
 		utterance.Target = PoolTarget
 	}
+	if utterance.Depth == "" {
+		utterance.Depth = DepthQuick
+	}
 	_, err = transaction.Exec(`INSERT INTO utterances (sequence, utterance_id, client_utterance_id, principal_id, mode, strategy, trigger,
 		speech_started_at_client_ms, speech_started_at_ms, client_clock_skew_ms, received_at_ms, audio_streaming, audio_format, replay_id,
-		target_kind, target_session_id, target_signal_id, confirm_before_send, trigger_detail) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		target_kind, target_session_id, target_signal_id, confirm_before_send, trigger_detail, depth) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		next, utterance.UtteranceID, utterance.ClientUtteranceID, utterance.PrincipalID, utterance.Mode, utterance.Strategy, utterance.Trigger,
 		utterance.SpeechStartedAtClientMs, utterance.SpeechStartedAtMs, utterance.ClientClockSkewMs, utterance.ReceivedAtMs,
 		utterance.AudioStreaming, utterance.AudioFormat, utterance.ReplayID,
-		utterance.Target.Kind, utterance.Target.SessionID, utterance.Target.SignalID, utterance.ConfirmBeforeSend, utterance.TriggerDetail)
+		utterance.Target.Kind, utterance.Target.SessionID, utterance.Target.SignalID, utterance.ConfirmBeforeSend, utterance.TriggerDetail, utterance.Depth)
 	if err != nil {
 		return Utterance{}, false, err
 	}
@@ -518,12 +542,13 @@ func (s *Store) InsertSegment(segment Segment) (bool, error) {
 	}
 	result, err := s.db.Exec(`INSERT INTO segments (utterance_id, segment_index, text, speech_ended_at_client_ms, speech_ended_at_ms, client_clock_skew_ms, received_at_ms,
 		source, audio_size_bytes, audio_duration_ms, transcription_started_at_ms, transcribed_at_ms, transcript_raw,
-		detected_speech_start_offset_ms, detected_speech_end_offset_ms, endpointed_at_ms, transcriber, mean_speech_probability, voiced_ms, dropped_reason)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (utterance_id, segment_index) DO NOTHING`,
+		detected_speech_start_offset_ms, detected_speech_end_offset_ms, endpointed_at_ms, transcriber, mean_speech_probability, voiced_ms, dropped_reason,
+		turn_end, turn_complete_probability)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (utterance_id, segment_index) DO NOTHING`,
 		segment.UtteranceID, segment.Index, segment.Text, segment.SpeechEndedAtClientMs, segment.SpeechEndedAtMs, segment.ClientClockSkewMs, segment.ReceivedAtMs,
 		segment.Source, segment.AudioSizeBytes, segment.AudioDurationMs, segment.TranscriptionStartedAtMs, segment.TranscribedAtMs, segment.TranscriptRaw,
 		segment.DetectedSpeechStartOffsetMs, segment.DetectedSpeechEndOffsetMs, segment.EndpointedAtMs, segment.Transcriber,
-		segment.MeanSpeechProbability, segment.VoicedMs, segment.DroppedReason)
+		segment.MeanSpeechProbability, segment.VoicedMs, segment.DroppedReason, segment.TurnEnd, segment.TurnCompleteProbability)
 	if err != nil {
 		return false, err
 	}
@@ -535,7 +560,8 @@ func (s *Store) InsertSegment(segment Segment) (bool, error) {
 func (s *Store) Segments(utteranceID string) ([]Segment, error) {
 	rows, err := s.db.Query(`SELECT utterance_id, segment_index, text, speech_ended_at_client_ms, speech_ended_at_ms, client_clock_skew_ms, received_at_ms,
 		source, audio_size_bytes, audio_duration_ms, transcription_started_at_ms, transcribed_at_ms, transcript_raw,
-		detected_speech_start_offset_ms, detected_speech_end_offset_ms, endpointed_at_ms, transcriber, mean_speech_probability, voiced_ms, dropped_reason
+		detected_speech_start_offset_ms, detected_speech_end_offset_ms, endpointed_at_ms, transcriber, mean_speech_probability, voiced_ms, dropped_reason,
+		turn_end, turn_complete_probability
 		FROM segments WHERE utterance_id = ? ORDER BY segment_index`, utteranceID)
 	if err != nil {
 		return nil, err
@@ -548,7 +574,7 @@ func (s *Store) Segments(utteranceID string) ([]Segment, error) {
 			&segment.ClientClockSkewMs, &segment.ReceivedAtMs, &segment.Source, &segment.AudioSizeBytes, &segment.AudioDurationMs,
 			&segment.TranscriptionStartedAtMs, &segment.TranscribedAtMs, &segment.TranscriptRaw,
 			&segment.DetectedSpeechStartOffsetMs, &segment.DetectedSpeechEndOffsetMs, &segment.EndpointedAtMs, &segment.Transcriber,
-			&segment.MeanSpeechProbability, &segment.VoicedMs, &segment.DroppedReason); err != nil {
+			&segment.MeanSpeechProbability, &segment.VoicedMs, &segment.DroppedReason, &segment.TurnEnd, &segment.TurnCompleteProbability); err != nil {
 			return nil, err
 		}
 		segment.TranscriptionMs = difference(segment.TranscriptionStartedAtMs, segment.TranscribedAtMs)
@@ -570,10 +596,10 @@ func (s *Store) InsertUtteranceSession(session UtteranceSession) error {
 	if err != nil {
 		return err
 	}
-	return s.exec(`INSERT INTO utterance_sessions (session_id, utterance_id, segment_indexes, text, role, pooled, pooled_session_state, effort, model, instance_id, dispatch_started_at_ms, working_directory)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+	return s.exec(`INSERT INTO utterance_sessions (session_id, utterance_id, segment_indexes, text, role, pooled, pooled_session_state, effort, model, instance_id, dispatch_started_at_ms, working_directory, service_tier)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		session.SessionID, session.UtteranceID, string(indexes), session.Text, session.Role, session.Pooled, session.PooledSessionState,
-		session.Effort, session.Model, session.InstanceID, session.DispatchStartedAtMs, session.WorkingDirectory)
+		session.Effort, session.Model, session.InstanceID, session.DispatchStartedAtMs, session.WorkingDirectory, session.ServiceTier)
 }
 
 // SetSessionRole records a session's role.
@@ -589,6 +615,17 @@ func (s *Store) SetSessionDispatched(sessionID string, atMs int64) error {
 // SetSessionFirstBlock records the first block event, once.
 func (s *Store) SetSessionFirstBlock(sessionID string, atMs int64) error {
 	return s.exec(`UPDATE utterance_sessions SET first_block_at_ms = ? WHERE session_id = ? AND first_block_at_ms IS NULL`, atMs, sessionID)
+}
+
+// SetSessionFirstText records when the first words of the reply arrived, once.
+func (s *Store) SetSessionFirstText(sessionID string, atMs int64) error {
+	return s.exec(`UPDATE utterance_sessions SET first_text_at_ms = ? WHERE session_id = ? AND first_text_at_ms IS NULL`, atMs, sessionID)
+}
+
+// SetFollowUpFirstText records when the first words of a follow-up's reply
+// arrived, once.
+func (s *Store) SetFollowUpFirstText(sequence, atMs int64) error {
+	return s.exec(`UPDATE session_follow_ups SET first_text_at_ms = ? WHERE sequence = ? AND first_text_at_ms IS NULL`, atMs, sequence)
 }
 
 // SetSessionResult records the result event, once.
@@ -615,7 +652,7 @@ func (s *Store) SetSessionError(sessionID, message string) error {
 func (s *Store) UtteranceSessions(utteranceID string) ([]UtteranceSession, error) {
 	rows, err := s.db.Query(`SELECT session_id, utterance_id, segment_indexes, text, role, pooled, pooled_session_state, effort, model, instance_id,
 		dispatch_started_at_ms, dispatched_at_ms, first_block_at_ms, result_at_ms, stopped_at_ms, stop_reason, error,
-		working_directory, reply_text, turn_cost_usd
+		working_directory, reply_text, turn_cost_usd, first_text_at_ms, service_tier
 		FROM utterance_sessions WHERE utterance_id = ? ORDER BY rowid`, utteranceID)
 	if err != nil {
 		return nil, err
@@ -628,7 +665,7 @@ func (s *Store) UtteranceSessions(utteranceID string) ([]UtteranceSession, error
 		if err := rows.Scan(&session.SessionID, &session.UtteranceID, &indexes, &session.Text, &session.Role, &session.Pooled, &session.PooledSessionState,
 			&session.Effort, &session.Model, &session.InstanceID, &session.DispatchStartedAtMs, &session.DispatchedAtMs, &session.FirstBlockAtMs,
 			&session.ResultAtMs, &session.StoppedAtMs, &session.StopReason, &session.Error,
-			&session.WorkingDirectory, &session.ReplyText, &session.TurnCostUSD); err != nil {
+			&session.WorkingDirectory, &session.ReplyText, &session.TurnCostUSD, &session.FirstTextAtMs, &session.ServiceTier); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(indexes), &session.SegmentIndexes); err != nil {
@@ -687,8 +724,8 @@ func (s *Store) SetFollowUpError(sequence int64, message string) error {
 }
 
 func (s *Store) sessionFollowUps(utteranceID string) ([]SessionFollowUp, error) {
-	rows, err := s.db.Query(`SELECT sequence, session_id, segment_indexes, text, interrupted_reply, sent_at_ms, first_block_at_ms, result_at_ms, reply_text, turn_cost_usd, error
-		FROM session_follow_ups WHERE utterance_id = ? ORDER BY sequence`, utteranceID)
+	rows, err := s.db.Query(`SELECT sequence, session_id, segment_indexes, text, interrupted_reply, sent_at_ms, first_block_at_ms, result_at_ms, reply_text, turn_cost_usd, error,
+		first_text_at_ms FROM session_follow_ups WHERE utterance_id = ? ORDER BY sequence`, utteranceID)
 	if err != nil {
 		return nil, err
 	}
@@ -698,7 +735,7 @@ func (s *Store) sessionFollowUps(utteranceID string) ([]SessionFollowUp, error) 
 		var followUp SessionFollowUp
 		var indexes string
 		if err := rows.Scan(&followUp.Sequence, &followUp.SessionID, &indexes, &followUp.Text, &followUp.InterruptedReply, &followUp.SentAtMs,
-			&followUp.FirstBlockAtMs, &followUp.ResultAtMs, &followUp.ReplyText, &followUp.TurnCostUSD, &followUp.Error); err != nil {
+			&followUp.FirstBlockAtMs, &followUp.ResultAtMs, &followUp.ReplyText, &followUp.TurnCostUSD, &followUp.Error, &followUp.FirstTextAtMs); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(indexes), &followUp.SegmentIndexes); err != nil {
@@ -787,19 +824,20 @@ type PooledSession struct {
 	Effort           string
 	Model            string
 	WorkingDirectory string
+	ServiceTier      string
 	CreatedAtMs      int64
 }
 
 // InsertPooledSession records a session started for the pool.
 func (s *Store) InsertPooledSession(session PooledSession) error {
-	return s.exec(`INSERT INTO pooled_sessions (session_id, principal_id, instance_id, effort, model, working_directory, created_at_ms) VALUES (?,?,?,?,?,?,?)`,
-		session.SessionID, session.PrincipalID, session.InstanceID, session.Effort, session.Model, session.WorkingDirectory, session.CreatedAtMs)
+	return s.exec(`INSERT INTO pooled_sessions (session_id, principal_id, instance_id, effort, model, working_directory, service_tier, created_at_ms) VALUES (?,?,?,?,?,?,?,?)`,
+		session.SessionID, session.PrincipalID, session.InstanceID, session.Effort, session.Model, session.WorkingDirectory, session.ServiceTier, session.CreatedAtMs)
 }
 
 // WaitingPooledSessions returns every pooled session neither taken nor
 // released, oldest first.
 func (s *Store) WaitingPooledSessions() ([]PooledSession, error) {
-	rows, err := s.db.Query(`SELECT session_id, principal_id, instance_id, effort, model, working_directory, created_at_ms
+	rows, err := s.db.Query(`SELECT session_id, principal_id, instance_id, effort, model, working_directory, service_tier, created_at_ms
 		FROM pooled_sessions WHERE taken_at_ms IS NULL AND released_at_ms IS NULL ORDER BY created_at_ms`)
 	if err != nil {
 		return nil, err
@@ -809,7 +847,7 @@ func (s *Store) WaitingPooledSessions() ([]PooledSession, error) {
 	for rows.Next() {
 		var session PooledSession
 		if err := rows.Scan(&session.SessionID, &session.PrincipalID, &session.InstanceID, &session.Effort, &session.Model,
-			&session.WorkingDirectory, &session.CreatedAtMs); err != nil {
+			&session.WorkingDirectory, &session.ServiceTier, &session.CreatedAtMs); err != nil {
 			return nil, err
 		}
 		sessions = append(sessions, session)
@@ -841,6 +879,7 @@ type LatencySample struct {
 	DispatchStartedAtMs      int64
 	DispatchedAtMs           *int64
 	FirstBlockAtMs           *int64
+	FirstTextAtMs            *int64
 	ResultAtMs               *int64
 }
 
@@ -849,7 +888,7 @@ type LatencySample struct {
 // out: they are compared by configuration.
 func (s *Store) LatencySamples() ([]LatencySample, error) {
 	rows, err := s.db.Query(`SELECT u.strategy, u.trigger, us.pooled, us.segment_indexes, us.dispatch_started_at_ms, us.dispatched_at_ms,
-		us.first_block_at_ms, us.result_at_ms, us.utterance_id
+		us.first_block_at_ms, us.first_text_at_ms, us.result_at_ms, us.utterance_id
 		FROM utterance_sessions us JOIN utterances u ON u.utterance_id = us.utterance_id
 		WHERE u.replay_id = ''`)
 	if err != nil {
@@ -865,7 +904,7 @@ func (s *Store) LatencySamples() ([]LatencySample, error) {
 		var p pending
 		var indexesJSON string
 		if err := rows.Scan(&p.sample.Strategy, &p.sample.Trigger, &p.sample.Pooled, &indexesJSON, &p.sample.DispatchStartedAtMs,
-			&p.sample.DispatchedAtMs, &p.sample.FirstBlockAtMs, &p.sample.ResultAtMs, &p.utteranceID); err != nil {
+			&p.sample.DispatchedAtMs, &p.sample.FirstBlockAtMs, &p.sample.FirstTextAtMs, &p.sample.ResultAtMs, &p.utteranceID); err != nil {
 			rows.Close()
 			return nil, err
 		}

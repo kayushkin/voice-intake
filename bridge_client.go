@@ -26,6 +26,9 @@ type SessionCreation struct {
 	Model            string
 	WorkingDirectory string
 	DisplayName      string
+	// ServiceTier is the provider's speed tier, passed to the harness as
+	// service_tier; empty passes none.
+	ServiceTier string
 	// MaxBudgetUSD is the session's spend ceiling; zero sets none.
 	MaxBudgetUSD float64
 }
@@ -262,6 +265,9 @@ func (b *HTTPSessionBridge) CreateSession(ctx context.Context, creation SessionC
 	}
 	if creation.Model != "" {
 		harnessConfig["model"] = creation.Model
+	}
+	if creation.ServiceTier != "" {
+		harnessConfig["service_tier"] = creation.ServiceTier
 	}
 	encodedConfig, err := json.Marshal(harnessConfig)
 	if err != nil {

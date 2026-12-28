@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // SpeechTranscriber turns a segment's audio into text.
@@ -29,6 +31,9 @@ type Transcript struct {
 	// Words is empty when the service gives no word times (whisper-server's
 	// json answer has none; speech-server's has them).
 	Words []TranscriptWord
+	// TranscribedBy names the service that answered, when more than one was
+	// asked; empty when only one was.
+	TranscribedBy string
 }
 
 // TranscriptWord is one word and where it lies in the audio sent.
@@ -54,6 +59,88 @@ func (transcribers Transcribers) Named(name string) (SpeechTranscriber, error) {
 	}
 	sort.Strings(names)
 	return nil, fmt.Errorf("no transcriber is named %q; %s (VOICE_INTAKE_TRANSCRIBERS) names: %s", name, SettingTranscribers, strings.Join(names, ", "))
+}
+
+// transcriberWithBackup asks one service and, when it has failed or is
+// slower than delay, a second one as well; the first answer is used. A
+// graphics card in another building can be off, and a person who has just
+// spoken must not wait to find out.
+type transcriberWithBackup struct {
+	first, backup         SpeechTranscriber
+	firstName, backupName string
+	delay                 time.Duration
+}
+
+// WithBackup returns the transcriber called name backed by the one called
+// backupName, or by itself when backupName is empty or the same.
+func (transcribers Transcribers) WithBackup(name, backupName string, delay time.Duration) (SpeechTranscriber, error) {
+	first, err := transcribers.Named(name)
+	if err != nil || backupName == "" || backupName == name {
+		return first, err
+	}
+	backup, err := transcribers.Named(backupName)
+	if err != nil {
+		return nil, err
+	}
+	return &transcriberWithBackup{first: first, backup: backup, firstName: name, backupName: backupName, delay: delay}, nil
+}
+
+// withoutBackup is the first service of a transcriber with a backup, or the
+// transcriber itself.
+func withoutBackup(transcriber SpeechTranscriber) SpeechTranscriber {
+	if withBackup, ok := transcriber.(*transcriberWithBackup); ok {
+		return withBackup.first
+	}
+	return transcriber
+}
+
+// Transcribe answers with whichever service answers first. It fails only
+// when both have.
+func (t *transcriberWithBackup) Transcribe(ctx context.Context, wav []byte) (Transcript, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		transcript Transcript
+		err        error
+	}
+	answers := make(chan answer, 2)
+	ask := func(name string, transcriber SpeechTranscriber) {
+		transcript, err := transcriber.Transcribe(ctx, wav)
+		if err != nil {
+			err = fmt.Errorf("%s: %w", name, err)
+		}
+		transcript.TranscribedBy = name
+		answers <- answer{transcript, err}
+	}
+	go ask(t.firstName, t.first)
+	late := time.NewTimer(t.delay)
+	defer late.Stop()
+	waiting, backupAsked := 1, false
+	askBackup := func(why string) {
+		log.Printf("[transcribe] %s %s, so %s is asked too", t.firstName, why, t.backupName)
+		backupAsked = true
+		waiting++
+		go ask(t.backupName, t.backup)
+	}
+	var failures []error
+	for waiting > 0 {
+		select {
+		case given := <-answers:
+			waiting--
+			if given.err == nil {
+				return given.transcript, nil
+			}
+			failures = append(failures, given.err)
+			if !backupAsked {
+				askBackup("failed (" + given.err.Error() + ")")
+			}
+		case <-late.C:
+			if !backupAsked {
+				askBackup(fmt.Sprintf("has not answered in %s", t.delay))
+			}
+		}
+	}
+	return Transcript{}, errors.Join(failures...)
 }
 
 // WhisperServerTranscriber calls a whisper.cpp whisper-server's inference

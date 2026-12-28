@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// The phone app's releases. voice-intake owns the phone client's releases: a
+// The phone and watch apps' releases. voice-intake owns its clients' releases: a
 // build machine publishes each signed APK through the loopback-only admin
 // route, and the app asks the phone routes whether a newer one exists and
 // downloads it, behind the same sign-in as the rest of /api/voice/.
@@ -35,7 +35,31 @@ const maximumAppReleaseBytes = 256 << 20
 // zipLocalFileHeader is how every APK, a zip file, begins.
 var zipLocalFileHeader = []byte("PK\x03\x04")
 
-// AppRelease is one published build of the phone app.
+// appReleaseTables names the applications that publish releases here, and
+// the table each one's are in: version codes count separately.
+var appReleaseTables = map[string]string{"phone": "app_releases", "watch": "watch_app_releases"}
+
+// defaultReleaseApplication is the application of a request that names none:
+// the phone app asks without naming itself.
+const defaultReleaseApplication = "phone"
+
+// releaseApplication reads ?application= of a release route.
+func releaseApplication(r *http.Request) (string, error) {
+	application := r.URL.Query().Get("application")
+	if application == "" {
+		return defaultReleaseApplication, nil
+	}
+	if appReleaseTables[application] == "" {
+		names := map[string]bool{}
+		for name := range appReleaseTables {
+			names[name] = true
+		}
+		return "", fmt.Errorf("application %q is not one of %s", application, sortedKeys(names))
+	}
+	return application, nil
+}
+
+// AppRelease is one published build of the phone or watch app.
 type AppRelease struct {
 	VersionCode   int64  `json:"version_code"`
 	VersionName   string `json:"version_name"`
@@ -54,15 +78,15 @@ var ErrAppReleaseNotNewer = errors.New("version_code is not greater than every p
 // InsertAppRelease records a release. A version code at or below the highest
 // already published is ErrAppReleaseNotNewer, so the phone never sees the
 // latest release go backwards.
-func (s *Store) InsertAppRelease(release AppRelease) error {
+func (s *Store) InsertAppRelease(application string, release AppRelease) error {
 	var highest sql.NullInt64
-	if err := s.db.QueryRow(`SELECT MAX(version_code) FROM app_releases`).Scan(&highest); err != nil {
+	if err := s.db.QueryRow(`SELECT MAX(version_code) FROM ` + appReleaseTables[application]).Scan(&highest); err != nil {
 		return fmt.Errorf("read highest app release: %w", err)
 	}
 	if highest.Valid && release.VersionCode <= highest.Int64 {
 		return fmt.Errorf("%w: %d is not above %d", ErrAppReleaseNotNewer, release.VersionCode, highest.Int64)
 	}
-	return s.exec(`INSERT INTO app_releases (version_code, version_name, commit_sha, sha256, size_bytes, filename, published_at_ms)
+	return s.exec(`INSERT INTO `+appReleaseTables[application]+` (version_code, version_name, commit_sha, sha256, size_bytes, filename, published_at_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		release.VersionCode, release.VersionName, release.Commit, release.SHA256, release.SizeBytes, release.Filename, release.PublishedAtMs)
 }
@@ -79,18 +103,18 @@ func scanAppRelease(row rowScanner) (AppRelease, error) {
 }
 
 // LatestAppRelease is the release with the highest version code.
-func (s *Store) LatestAppRelease() (AppRelease, error) {
-	return scanAppRelease(s.db.QueryRow(`SELECT ` + appReleaseColumns + ` FROM app_releases ORDER BY version_code DESC LIMIT 1`))
+func (s *Store) LatestAppRelease(application string) (AppRelease, error) {
+	return scanAppRelease(s.db.QueryRow(`SELECT ` + appReleaseColumns + ` FROM ` + appReleaseTables[application] + ` ORDER BY version_code DESC LIMIT 1`))
 }
 
 // GetAppRelease is the release with this version code.
-func (s *Store) GetAppRelease(versionCode int64) (AppRelease, error) {
-	return scanAppRelease(s.db.QueryRow(`SELECT `+appReleaseColumns+` FROM app_releases WHERE version_code = ?`, versionCode))
+func (s *Store) GetAppRelease(application string, versionCode int64) (AppRelease, error) {
+	return scanAppRelease(s.db.QueryRow(`SELECT `+appReleaseColumns+` FROM `+appReleaseTables[application]+` WHERE version_code = ?`, versionCode))
 }
 
 // AppReleases is every release, newest first.
-func (s *Store) AppReleases() ([]AppRelease, error) {
-	rows, err := s.db.Query(`SELECT ` + appReleaseColumns + ` FROM app_releases ORDER BY version_code DESC`)
+func (s *Store) AppReleases(application string) ([]AppRelease, error) {
+	rows, err := s.db.Query(`SELECT ` + appReleaseColumns + ` FROM ` + appReleaseTables[application] + ` ORDER BY version_code DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("list app releases: %w", err)
 	}
@@ -147,6 +171,10 @@ func (s *Server) publishAppRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	query := r.URL.Query()
 	var problems []string
+	application, err := releaseApplication(r)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
 	versionCode, err := strconv.ParseInt(query.Get("version_code"), 10, 64)
 	if err != nil || versionCode <= 0 {
 		problems = append(problems, fmt.Sprintf("version_code %q must be a whole number above zero", query.Get("version_code")))
@@ -166,7 +194,7 @@ func (s *Server) publishAppRelease(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, strings.Join(problems, "; "))
 		return
 	}
-	if _, err := s.store.GetAppRelease(versionCode); err == nil {
+	if _, err := s.store.GetAppRelease(application, versionCode); err == nil {
 		writeError(w, http.StatusConflict, fmt.Sprintf("version_code %d is already published", versionCode))
 		return
 	} else if !errors.Is(err, ErrNotFound) {
@@ -210,6 +238,9 @@ func (s *Server) publishAppRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filename := fmt.Sprintf("voice-bridge-%d.apk", versionCode)
+	if application != defaultReleaseApplication {
+		filename = fmt.Sprintf("voice-bridge-%s-%d.apk", application, versionCode)
+	}
 	finalPath := filepath.Join(s.appReleaseDirectory, filename)
 	if _, err := os.Stat(finalPath); err == nil {
 		writeError(w, http.StatusConflict, fmt.Sprintf("%s already exists in the release directory with no release row; move it away by hand", filename))
@@ -222,7 +253,7 @@ func (s *Server) publishAppRelease(w http.ResponseWriter, r *http.Request) {
 	keepTemporary = true
 	release := AppRelease{VersionCode: versionCode, VersionName: versionName, Commit: commit, SHA256: hex.EncodeToString(hash.Sum(nil)),
 		SizeBytes: sizeBytes, PublishedAtMs: s.now().UnixMilli(), Filename: filename}
-	if err := s.store.InsertAppRelease(release); err != nil {
+	if err := s.store.InsertAppRelease(application, release); err != nil {
 		os.Remove(finalPath)
 		if errors.Is(err, ErrAppReleaseNotNewer) {
 			writeError(w, http.StatusConflict, err.Error())
@@ -249,7 +280,12 @@ func checkLooksLikeAnAPK(path string) error {
 
 // listAppReleases is GET /admin/app/releases: every release, newest first.
 func (s *Server) listAppReleases(w http.ResponseWriter, r *http.Request) {
-	releases, err := s.store.AppReleases()
+	application, err := releaseApplication(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	releases, err := s.store.AppReleases(application)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -259,9 +295,14 @@ func (s *Server) listAppReleases(w http.ResponseWriter, r *http.Request) {
 
 // latestAppRelease is GET /api/voice/app/releases/latest.
 func (s *Server) latestAppRelease(w http.ResponseWriter, r *http.Request) {
-	release, err := s.store.LatestAppRelease()
+	application, err := releaseApplication(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	release, err := s.store.LatestAppRelease(application)
 	if errors.Is(err, ErrNotFound) {
-		writeError(w, http.StatusNotFound, "no app release is published")
+		writeError(w, http.StatusNotFound, "no "+application+" app release is published")
 		return
 	}
 	if err != nil {
@@ -278,14 +319,19 @@ func (s *Server) downloadAppRelease(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "no app release directory is set")
 		return
 	}
+	application, err := releaseApplication(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	versionCode, err := strconv.ParseInt(r.PathValue("version_code"), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("version code %q is not a whole number", r.PathValue("version_code")))
 		return
 	}
-	release, err := s.store.GetAppRelease(versionCode)
+	release, err := s.store.GetAppRelease(application, versionCode)
 	if errors.Is(err, ErrNotFound) {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("no app release %d", versionCode))
+		writeError(w, http.StatusNotFound, fmt.Sprintf("no %s app release %d", application, versionCode))
 		return
 	}
 	if err != nil {
@@ -299,7 +345,11 @@ func (s *Server) downloadAppRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 	w.Header().Set("Content-Type", AppReleaseContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="voice-bridge-%s.apk"`, release.VersionName))
+	name := "voice-bridge"
+	if application != defaultReleaseApplication {
+		name += "-" + application
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.apk"`, name, release.VersionName))
 	w.Header().Set("ETag", `"`+release.SHA256+`"`)
 	http.ServeContent(w, r, "", time.UnixMilli(release.PublishedAtMs), file)
 }

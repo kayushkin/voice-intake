@@ -55,6 +55,11 @@ func main() {
 		log.Printf("voice-intake: VOICE_INTAKE_SPEECH_DETECTION_URL is empty; streaming utterances will be refused with 503")
 	}
 	dispatcher.SetSpeechServices(detector, transcribers)
+	if turnDetectionURL := registry.String(voiceintake.SettingTurnDetectionURL); turnDetectionURL != "" {
+		dispatcher.SetTurnDetector(voiceintake.NewSpeechServerTurnDetector(turnDetectionURL))
+	} else {
+		log.Printf("voice-intake: VOICE_INTAKE_TURN_DETECTION_URL is empty; segments end by silence alone")
+	}
 	dispatcher.SetReplayRecordingDirectory(filepath.Join(dataDirectory, "replay-recordings"))
 	server := voiceintake.NewServer(store, dispatcher, pool, registry, transcribers, principals, time.Now)
 	server.SetAppReleaseDirectory(filepath.Join(dataDirectory, "app-releases"))
@@ -62,10 +67,12 @@ func main() {
 
 	modelStore := voiceintake.NewModelStoreChecks(absorbedStores)
 	server.SetSettingValidator(voiceintake.SettingAddresseeCheckModelRole, modelStore.CheckRole)
-	server.SetSettingValidator(voiceintake.SettingTranscriber, func(ctx context.Context, name string) error {
+	validateTranscriber := func(ctx context.Context, name string) error {
 		_, err := transcribers.Named(name)
 		return err
-	})
+	}
+	server.SetSettingValidator(voiceintake.SettingTranscriber, validateTranscriber)
+	server.SetSettingValidator(voiceintake.SettingBackupTranscriber, validateTranscriber)
 	validateInstance := func(ctx context.Context, instanceID string) error {
 		exists, err := bridge.InstanceExists(ctx, instanceID)
 		if err != nil {
@@ -78,6 +85,8 @@ func main() {
 	}
 	server.SetSettingValidator(voiceintake.SettingDefaultModel, modelStore.CheckModel)
 	server.SetSettingValidator(voiceintake.SettingRaisedModel, modelStore.CheckModel)
+	server.SetSettingValidator(voiceintake.SettingUltraModel, modelStore.CheckModel)
+	server.SetSettingValidator(voiceintake.SettingUltraInstanceID, validateInstance)
 	server.SetSettingValidator(voiceintake.SettingInstanceID, validateInstance)
 	server.SetSettingValidator(voiceintake.SettingRaisedInstanceID, validateInstance)
 	registry.OnChange(func(key string) {
@@ -89,6 +98,9 @@ func main() {
 		defer cancel()
 		if err := pool.Restore(ctx); err != nil {
 			log.Printf("[pool] ERROR restore: %v", err)
+		}
+		if seconds := registry.Integer(voiceintake.SettingPoolCheckInterval); seconds > 0 {
+			pool.CheckRegularly(context.Background(), time.Duration(seconds)*time.Second)
 		}
 	}()
 

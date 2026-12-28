@@ -178,3 +178,36 @@ func mustRequest(t *testing.T, address string) *http.Request {
 	}
 	return request
 }
+
+func TestTheWatchAppsReleasesCountSeparately(t *testing.T) {
+	server := newAppReleaseServer(t, testPublishToken)
+	if response, body := publish(t, server, testPublishToken, "70", "0.9.19", fakeAPK("phone")); response.StatusCode != http.StatusCreated {
+		t.Fatalf("publish the phone app = %d %s", response.StatusCode, body)
+	}
+	publishWatch := func(versionCode string) *http.Response {
+		request, _ := http.NewRequest(http.MethodPost, server.URL+"/admin/app/releases?application=watch&version_name=1.0&commit=abc1234&version_code="+versionCode, bytes.NewReader(fakeAPK("watch")))
+		request.Header.Set("Content-Type", AppReleaseContentType)
+		request.Header.Set(AppReleasePublishTokenHeader, testPublishToken)
+		response, _ := do(t, request)
+		return response
+	}
+	if response := publishWatch("1"); response.StatusCode != http.StatusCreated {
+		t.Fatalf("publish watch version 1 beside phone version 70 = %d", response.StatusCode)
+	}
+	if response := publishWatch("1"); response.StatusCode != http.StatusConflict {
+		t.Fatalf("publish watch version 1 again = %d, want 409", response.StatusCode)
+	}
+	for application, want := range map[string]string{"": "0.9.19", "phone": "0.9.19", "watch": "1.0"} {
+		_, body := phoneGet(t, server, "/api/voice/app/releases/latest?application="+application)
+		var release AppRelease
+		if err := json.Unmarshal(body, &release); err != nil || release.VersionName != want {
+			t.Fatalf("latest for %q = %s, want %s", application, body, want)
+		}
+	}
+	if _, body := phoneGet(t, server, "/api/voice/app/releases/1/apk?application=watch"); !bytes.Equal(body, fakeAPK("watch")) {
+		t.Fatalf("the watch APK = %q", body)
+	}
+	if response, _ := phoneGet(t, server, "/api/voice/app/releases/latest?application=toaster"); response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("an unknown application = %d, want 400", response.StatusCode)
+	}
+}

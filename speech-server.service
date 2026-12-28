@@ -1,5 +1,5 @@
 [Unit]
-Description=speech-server: Parakeet transcription and Silero voice activity detection, kept in memory for voice-intake
+Description=speech-server: Parakeet transcription, Silero voice activity detection and Smart Turn, kept in memory for voice-intake
 After=network.target
 
 [Service]
@@ -8,6 +8,12 @@ ExecStart=%h/bin/speech-server
 
 # Loopback, deliberately: it serves voice-intake on this host only.
 Environment=SPEECH_SERVER_ADDR=127.0.0.1:8335
+
+# Someone is waiting for every answer. Its memory stays out of swap: a
+# recognizer that had been swapped out took 17 s to answer the first press of
+# the day, and under 1 s after that (measured 2026-12-28).
+MemorySwapMax=0
+CPUWeight=1000
 
 # The model files and the library path are host settings. They go in a
 # host-local drop-in beside this unit, never here: see README "Host setup".

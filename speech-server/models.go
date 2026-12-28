@@ -3,6 +3,7 @@ package main
 /*
 #cgo LDFLAGS: -lparakeet -lwhisper -lggml -lggml-base
 #include <stdlib.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include "parakeet.h"
 #include "whisper.h"
@@ -21,9 +22,9 @@ static void quietLibraries(void) {
 	whisper_log_set(quietLog, NULL);
 }
 
-static struct parakeet_context * loadParakeet(const char * path) {
+static struct parakeet_context * loadParakeet(const char * path, bool useGPU) {
 	struct parakeet_context_params params = parakeet_context_default_params();
-	params.use_gpu = false;
+	params.use_gpu = useGPU;
 	return parakeet_init_from_file_with_params(path, params);
 }
 
@@ -70,11 +71,12 @@ type ParakeetTranscriber struct {
 	threads int
 }
 
-// LoadParakeetTranscriber loads a ggml Parakeet TDT model.
-func LoadParakeetTranscriber(modelPath string, threads int) (*ParakeetTranscriber, error) {
+// LoadParakeetTranscriber loads a ggml Parakeet TDT model, onto the graphics
+// card when useGPU is true.
+func LoadParakeetTranscriber(modelPath string, threads int, useGPU bool) (*ParakeetTranscriber, error) {
 	path := C.CString(modelPath)
 	defer C.free(unsafe.Pointer(path))
-	context := C.loadParakeet(path)
+	context := C.loadParakeet(path, C.bool(useGPU))
 	if context == nil {
 		return nil, fmt.Errorf("parakeet could not load the model %s", modelPath)
 	}

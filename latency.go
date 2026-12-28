@@ -30,8 +30,10 @@ var latencyMeasures = []struct {
 	{"received_to_dispatched", func(s LatencySample) *int64 { return difference(&s.SegmentReceivedAtMs, s.DispatchedAtMs) }},
 	{"speech_end_to_dispatched", func(s LatencySample) *int64 { return difference(&s.SpeechEndedAtMs, s.DispatchedAtMs) }},
 	{"dispatched_to_first_block", func(s LatencySample) *int64 { return difference(s.DispatchedAtMs, s.FirstBlockAtMs) }},
+	{"dispatched_to_first_text", func(s LatencySample) *int64 { return difference(s.DispatchedAtMs, s.FirstTextAtMs) }},
 	{"dispatched_to_result", func(s LatencySample) *int64 { return difference(s.DispatchedAtMs, s.ResultAtMs) }},
 	{"speech_end_to_first_block", func(s LatencySample) *int64 { return difference(&s.SpeechEndedAtMs, s.FirstBlockAtMs) }},
+	{"speech_end_to_first_text", func(s LatencySample) *int64 { return difference(&s.SpeechEndedAtMs, s.FirstTextAtMs) }},
 	{"speech_end_to_result", func(s LatencySample) *int64 { return difference(&s.SpeechEndedAtMs, s.ResultAtMs) }},
 }
 

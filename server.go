@@ -29,12 +29,13 @@ var (
 	utteranceModes      = map[string]bool{"quick": true, "long": true}
 	utteranceStrategies = map[string]bool{"endpoint": true, "eager": true, "manual": true}
 	utteranceTriggers   = map[string]bool{"tile": true, "widget": true, "side_key": true, "assistant": true, "accessibility": true,
-		"shortcut": true, "app": true, "notification": true, TriggerKeyboard: true}
+		"shortcut": true, "app": true, "notification": true, TriggerKeyboard: true, "dash": true, "watch": true}
 	audioContentTypes = map[string]bool{"audio/wav": true, "audio/ogg": true, "audio/flac": true}
 )
 
-// followLimit is how long GET …/events stays open at most.
-const followLimit = 5 * time.Minute
+// followLimit is how long GET …/events stays open at most: longer than an
+// ultra question may take, since its utterance ends only with its reply.
+const followLimit = ultraTurnLimit + 5*time.Minute
 
 // maximumAudioBytes bounds an uploaded recording.
 const maximumAudioBytes = 64 << 20
@@ -188,6 +189,8 @@ func (s *Server) createUtterance(w http.ResponseWriter, r *http.Request) {
 		SpeechStartedAtMs *int64 `json:"speech_started_at_ms"`
 		AudioStreaming    bool   `json:"audio_streaming"`
 		AudioFormat       string `json:"audio_format"`
+		// Depth is optional: quick, the default, or ultra.
+		Depth string `json:"depth"`
 		// Target is optional; left out, the words go to the pool.
 		Target *UtteranceTarget `json:"target"`
 		// ConfirmBeforeSend is optional and off when left out. A client that
@@ -232,6 +235,15 @@ func (s *Server) createUtterance(w http.ResponseWriter, r *http.Request) {
 			problems = append(problems, err.Error())
 		}
 	}
+	if body.Depth == "" {
+		body.Depth = DepthQuick
+	}
+	if !utteranceDepths[body.Depth] {
+		problems = append(problems, fmt.Sprintf("depth %q is not one of %s", body.Depth, sortedKeys(utteranceDepths)))
+	}
+	if body.Depth == DepthUltra && target.Kind != TargetPool {
+		problems = append(problems, "depth ultra is for target pool: any other target's session decides its own model and effort")
+	}
 	confirmBeforeSend := false
 	if body.ConfirmBeforeSend != nil {
 		if *body.ConfirmBeforeSend && !target.heldForConfirmation() {
@@ -253,7 +265,7 @@ func (s *Server) createUtterance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.AudioStreaming {
-		if err := s.dispatcher.streamingAvailable(StreamSettingsFrom(s.registry).Transcriber); err != nil {
+		if err := s.dispatcher.streamingAvailable(StreamSettingsFrom(s.registry)); err != nil {
 			writeError(w, http.StatusServiceUnavailable, err.Error())
 			return
 		}
@@ -261,6 +273,7 @@ func (s *Server) createUtterance(w http.ResponseWriter, r *http.Request) {
 	utterance, created, err := s.store.CreateUtterance(Utterance{
 		ClientUtteranceID: body.ClientUtteranceID, PrincipalID: principalOf(r), Mode: body.Mode, Strategy: body.Strategy, Trigger: body.Trigger,
 		TriggerDetail:           body.TriggerDetail,
+		Depth:                   body.Depth,
 		SpeechStartedAtClientMs: *body.SpeechStartedAtMs, SpeechStartedAtMs: *body.SpeechStartedAtMs + skew, ClientClockSkewMs: skew, ReceivedAtMs: receivedAtMs,
 		AudioStreaming: body.AudioStreaming, AudioFormat: body.AudioFormat, Target: target, ConfirmBeforeSend: confirmBeforeSend,
 	})

@@ -22,6 +22,8 @@ const streamBytesPerMillisecond = segmentAudioSampleRate * segmentAudioBitsPerSa
 // inside the first and last sounds.
 const segmentPadding = 200 * time.Millisecond
 
+const segmentPaddingSamples = int(segmentPadding/time.Millisecond) * segmentAudioSampleRate / 1000
+
 // Stop reasons. The phone stops for its own reasons (user, reply_playing,
 // max_duration) or because this service told it to with stop_recording,
 // whose reasons it sends back.
@@ -81,11 +83,28 @@ func (e StreamOffsetAheadError) Error() string {
 type StreamOptions struct {
 	// Silence ends a segment; zero ends segments only at stop (long mode,
 	// manual strategy).
-	Silence            time.Duration
-	NoSpeechTimeout    time.Duration
-	MaximumRecording   time.Duration
+	Silence time.Duration
+	// TurnCompleteThreshold is the probability from which the turn
+	// detector's word ends a segment before Silence has passed; zero does
+	// not ask it. It is asked after TurnCheckSilence of silence and every
+	// TurnCheckSilence after that, and while it says the speaker has not
+	// finished the segment stays open for up to MaximumTurnSilence.
+	TurnCompleteThreshold float64
+	TurnCheckSilence      time.Duration
+	MaximumTurnSilence    time.Duration
+	// PartialTranscriptInterval is how often the words so far are
+	// transcribed and shown while the person speaks; zero shows none.
+	PartialTranscriptInterval time.Duration
+	NoSpeechTimeout           time.Duration
+	MaximumRecording          time.Duration
+	// ContinuationWindow tells the recording to stop this long after its
+	// last speech; zero keeps it listening until the person stops it.
 	ContinuationWindow time.Duration
 	TranscriberName    string
+	// BackupTranscriberName is asked too when TranscriberName fails or has
+	// not answered within BackupTranscriberDelay; empty is none.
+	BackupTranscriberName  string
+	BackupTranscriberDelay time.Duration
 	// MaximumSegments tells a recording that ends segments at pauses to
 	// stop once it has cut this many that were not too weak to count; zero
 	// is no limit.
@@ -104,16 +123,26 @@ type StreamOptions struct {
 // StreamOptionsFor picks the silence for the utterance's mode and strategy.
 func StreamOptionsFor(utterance Utterance, settings StreamSettings) StreamOptions {
 	options := StreamOptions{NoSpeechTimeout: settings.NoSpeechTimeout, MaximumRecording: settings.MaximumRecording,
-		ContinuationWindow: settings.ContinuationWindow, TranscriberName: settings.Transcriber,
+		ContinuationWindow: settings.ContinuationWindow, TranscriberName: settings.Transcriber, PartialTranscriptInterval: settings.PartialTranscriptInterval,
+		BackupTranscriberName: settings.BackupTranscriber, BackupTranscriberDelay: settings.BackupTranscriberDelay,
 		HighPassCutoffHertz: settings.HighPassCutoffHertz, MinimumSegmentMeanSpeechProbability: settings.MinimumSegmentMeanSpeechProbability}
+	// Dictation is long, but its words are wanted as they are said: each
+	// thought is a segment, and only the person ends the recording.
+	dictation := utterance.Target.Kind == TargetTranscriptOnly && utterance.Mode == "long"
 	switch {
-	case utterance.Mode == "long" || utterance.Strategy == "manual":
+	case (utterance.Mode == "long" && !dictation) || utterance.Strategy == "manual":
 	case utterance.Strategy == "eager":
 		options.Silence = settings.EagerSilence
 	default:
 		options.Silence = settings.EndpointSilence
+		options.TurnCompleteThreshold = settings.TurnCompleteThreshold
+		options.TurnCheckSilence = settings.TurnCheckSilence
+		options.MaximumTurnSilence = settings.MaximumTurnSilence
 	}
-	if options.Silence > 0 {
+	switch {
+	case dictation:
+		options.ContinuationWindow = 0
+	case options.Silence > 0:
 		options.MaximumSegments = settings.MaximumQuickSegments
 	}
 	return options
@@ -125,7 +154,12 @@ type audioStream struct {
 	utterance   Utterance
 	options     StreamOptions
 	transcriber SpeechTranscriber
-	detector    SpeechDetector
+	// partialTranscriber never waits for the backup: a late partial
+	// transcript is worth nothing.
+	partialTranscriber SpeechTranscriber
+	detector           SpeechDetector
+	// turnDetector is nil when none is set or the options do not ask for it.
+	turnDetector TurnDetector
 
 	mutex sync.Mutex
 	// pcm is the audio as recorded, which is shared into sessions;
@@ -149,17 +183,27 @@ type audioStream struct {
 	stopRecording       chan struct{}
 	stopped             bool
 	pending             sync.WaitGroup
+	// pause is the silence now running inside an open segment, if any.
+	pause              *pauseInSpeech
+	turnDetectorFailed bool
+	// The partial transcripts of speech still open: the audio the last one
+	// started covered and how long it took, and the audio of the one shown.
+	partialRunning        bool
+	partialsFailed        bool
+	partialEndSample      int
+	partialTook           time.Duration
+	partialShownEndSample int
 	// idleTimer ends the stream when no audio arrives for streamIdleLimit.
 	idleTimer *time.Timer
 }
 
 // streamingAvailable reports why a streaming utterance cannot be taken, if
 // it cannot.
-func (d *Dispatcher) streamingAvailable(transcriberName string) error {
+func (d *Dispatcher) streamingAvailable(settings StreamSettings) error {
 	if d.detector == nil {
 		return errors.New("no speech detector is set: " + SettingSpeechDetectionURL + " (VOICE_INTAKE_SPEECH_DETECTION_URL) is empty")
 	}
-	_, err := d.transcribers.Named(transcriberName)
+	_, err := d.transcribers.WithBackup(settings.Transcriber, settings.BackupTranscriber, settings.BackupTranscriberDelay)
 	return err
 }
 
@@ -169,7 +213,7 @@ func (d *Dispatcher) StartStream(utterance Utterance, options StreamOptions) err
 	if d.detector == nil {
 		return errors.New("no speech detector is set: " + SettingSpeechDetectionURL + " (VOICE_INTAKE_SPEECH_DETECTION_URL) is empty")
 	}
-	transcriber, err := d.transcribers.Named(options.TranscriberName)
+	transcriber, err := d.transcribers.WithBackup(options.TranscriberName, options.BackupTranscriberName, options.BackupTranscriberDelay)
 	if err != nil {
 		return err
 	}
@@ -180,8 +224,11 @@ func (d *Dispatcher) StartStream(utterance Utterance, options StreamOptions) err
 	run.mutex.Lock()
 	defer run.mutex.Unlock()
 	if run.stream == nil {
-		stream := &audioStream{run: run, utterance: utterance, options: options, transcriber: transcriber, detector: d.detector,
-			stopRecording: make(chan struct{}), highPass: newHighPassFilter(options.HighPassCutoffHertz)}
+		stream := &audioStream{run: run, utterance: utterance, options: options, transcriber: transcriber, partialTranscriber: withoutBackup(transcriber),
+			detector: d.detector, stopRecording: make(chan struct{}), highPass: newHighPassFilter(options.HighPassCutoffHertz)}
+		if options.TurnCompleteThreshold > 0 {
+			stream.turnDetector = d.turnDetector
+		}
 		if !options.Replay {
 			// A replay feeds its own audio and always stops itself.
 			stream.idleTimer = time.AfterFunc(streamIdleLimit, func() {
@@ -260,26 +307,27 @@ func (stream *audioStream) append(ctx context.Context, offset int64, chunk []byt
 	}
 	if stream.endpointer == nil {
 		stream.windowSamples = scores.WindowSamples
-		stream.endpointer = newEndpointer(scores.WindowSamples, stream.options.Silence)
+		stream.endpointer = newEndpointer(scores.WindowSamples)
 	}
 	stream.probabilities = append(stream.probabilities, scores.Probabilities...)
 	for index, probability := range scores.Probabilities {
-		event := stream.endpointer.feed(scores.FirstWindow+index, probability)
-		stream.act(event)
+		stream.act(stream.endpointer.feed(scores.FirstWindow+index, probability), "")
+		stream.considerPause()
 	}
+	stream.considerPartialTranscript()
 	stream.checkStopConditions()
 	stream.run.speechHeard(stream.endpointer.speechInProgress())
 	return total, nil
 }
 
-// act passes a detector change on: hearing to the phone, a segment's end to
-// transcription.
-func (stream *audioStream) act(event endpointerEvent) {
+// act passes a detector change on: hearing to the phone, a segment's end,
+// with what ended it, to transcription. The caller holds stream.mutex.
+func (stream *audioStream) act(event endpointerEvent, turnEnd string) {
 	if event.HearingChanged {
 		stream.run.hub.publish(eventHearing, map[string]any{"speech": event.Hearing})
 	}
 	if event.SegmentEnded {
-		stream.endSegment(event.StartSample, event.EndSample)
+		stream.endSegment(event.StartSample, event.EndSample, turnEnd)
 	}
 }
 
@@ -300,7 +348,7 @@ func (stream *audioStream) checkStopConditions() {
 		stream.sendStopRecording(StopReasonMaximumDuration)
 	case stream.heardSegments == 0 && !speaking && audioMs >= stream.options.NoSpeechTimeout.Milliseconds():
 		stream.sendStopRecording(StopReasonNoSpeech)
-	case stream.options.Silence > 0 && stream.heardSegments > 0 && !speaking && audioMs-lastSpeechEndMs >= stream.options.ContinuationWindow.Milliseconds():
+	case stream.options.Silence > 0 && stream.options.ContinuationWindow > 0 && stream.heardSegments > 0 && !speaking && audioMs-lastSpeechEndMs >= stream.options.ContinuationWindow.Milliseconds():
 		stream.sendStopRecording(StopReasonContinuationWindowClosed)
 	}
 }
@@ -358,22 +406,51 @@ func (stream *audioStream) isStopped() bool {
 	return stream.stopped
 }
 
+// cutSegment is the speech [startSample, endSample) as the transcriber hears
+// it, with padding, as a WAV. The caller holds stream.mutex.
+func (stream *audioStream) cutSegment(startSample, endSample int) []byte {
+	fromByte := max(0, (startSample-segmentPaddingSamples)*2)
+	toByte := min(len(stream.heardPCM), (endSample+segmentPaddingSamples)*2)
+	return pcmToWAV(stream.heardPCM[fromByte:toByte])
+}
+
+// endedSegment is a segment as it was cut: its audio and what was measured.
+type endedSegment struct {
+	index                      int
+	wav                        []byte
+	startOffsetMs, endOffsetMs int64
+	endpointedAtMs             int64
+	strength                   speechStrength
+	turnEnd                    string
+	// turnCompleteProbability is the turn detector's last word on the pause
+	// that ended the segment; nil when it did not answer.
+	turnCompleteProbability *float64
+	// early is a transcription of this very audio started at the pause.
+	early *earlyTranscription
+}
+
 // endSegment cuts the speech [startSample, endSample) with padding and has
-// it transcribed. The caller holds stream.mutex.
-func (stream *audioStream) endSegment(startSample, endSample int) {
+// it transcribed, unless that was started at the pause. The caller holds
+// stream.mutex.
+func (stream *audioStream) endSegment(startSample, endSample int, turnEnd string) {
 	d := stream.run.dispatcher
-	endpointedAtMs := d.now().UnixMilli()
-	index := stream.nextSegmentIndex
+	segment := endedSegment{index: stream.nextSegmentIndex, wav: stream.cutSegment(startSample, endSample), endpointedAtMs: d.now().UnixMilli(),
+		startOffsetMs: int64(startSample) * 1000 / segmentAudioSampleRate, endOffsetMs: int64(endSample) * 1000 / segmentAudioSampleRate,
+		strength: stream.speechStrength(startSample, endSample), turnEnd: turnEnd}
 	stream.nextSegmentIndex++
-	stream.run.segmentCut(index)
-	paddingSamples := int(segmentPadding.Milliseconds()) * segmentAudioSampleRate / 1000
-	fromByte := max(0, (startSample-paddingSamples)*2)
-	toByte := min(len(stream.heardPCM), (endSample+paddingSamples)*2)
-	wav := pcmToWAV(stream.heardPCM[fromByte:toByte])
-	startOffsetMs := int64(startSample) * 1000 / segmentAudioSampleRate
-	endOffsetMs := int64(endSample) * 1000 / segmentAudioSampleRate
-	strength := stream.speechStrength(startSample, endSample)
-	if weakSpeechReason(strength, stream.options.MinimumSegmentMeanSpeechProbability) == "" {
+	stream.run.segmentCut(segment.index)
+	if pause := stream.pause; pause != nil && pause.speechEndSample == endSample {
+		if pause.judged {
+			probability := pause.probability
+			segment.turnCompleteProbability = &probability
+		}
+		if pause.transcription != nil && pause.transcription.startSample == startSample {
+			segment.early = pause.transcription
+		}
+	}
+	stream.pause = nil
+	stream.partialShownEndSample = endSample
+	if weakSpeechReason(segment.strength, stream.options.MinimumSegmentMeanSpeechProbability) == "" {
 		stream.heardSegments++
 		stream.lastSpeechEndSample = endSample
 		if stream.options.MaximumSegments > 0 && stream.heardSegments >= stream.options.MaximumSegments {
@@ -386,7 +463,7 @@ func (stream *audioStream) endSegment(startSample, endSample int) {
 	stream.pending.Add(1)
 	go func() {
 		defer stream.pending.Done()
-		stream.transcribeSegment(index, wav, startOffsetMs, endOffsetMs, endpointedAtMs, strength)
+		stream.transcribeSegment(segment)
 	}()
 }
 
@@ -435,45 +512,56 @@ func weakSpeechReason(strength speechStrength, minimumMeanSpeechProbability floa
 // transcribeSegment transcribes a cut segment, stores it and hands it to
 // dispatch. A failed transcription is stored with no words, so the indexes
 // after it are not held up: in a stream nobody sends the segment again.
-func (stream *audioStream) transcribeSegment(index int, wav []byte, startOffsetMs, endOffsetMs, endpointedAtMs int64, strength speechStrength) {
+func (stream *audioStream) transcribeSegment(ended endedSegment) {
 	d := stream.run.dispatcher
-	utterance := stream.utterance
-	droppedReason := weakSpeechReason(strength, stream.options.MinimumSegmentMeanSpeechProbability)
+	utterance, index := stream.utterance, ended.index
+	droppedReason := weakSpeechReason(ended.strength, stream.options.MinimumSegmentMeanSpeechProbability)
 	var transcript Transcript
 	var startedAtMs, transcribedAtMs *int64
 	if droppedReason == "" {
-		ctx, cancel := context.WithTimeout(context.Background(), segmentTranscriptionLimit)
-		defer cancel()
-		started := d.now().UnixMilli()
-		var err error
-		transcript, err = stream.transcriber.Transcribe(ctx, wav)
-		transcribed := d.now().UnixMilli()
-		startedAtMs, transcribedAtMs = &started, &transcribed
-		if err != nil {
-			stream.run.recordError(fmt.Sprintf("segment %d: transcription failed after %d ms, so it is kept with no words: %v", index, transcribed-started, err))
+		early := ended.early
+		if early != nil {
+			<-early.finished
+		}
+		if early == nil || early.err != nil {
+			early = &earlyTranscription{startedAtMs: d.now().UnixMilli()}
+			ctx, cancel := context.WithTimeout(context.Background(), segmentTranscriptionLimit)
+			early.transcript, early.err = stream.transcriber.Transcribe(ctx, ended.wav)
+			cancel()
+			early.transcribedAtMs = d.now().UnixMilli()
+		}
+		transcript = early.transcript
+		startedAtMs, transcribedAtMs = &early.startedAtMs, &early.transcribedAtMs
+		if early.err != nil {
+			stream.run.recordError(fmt.Sprintf("segment %d: transcription failed after %d ms, so it is kept with no words: %v", index, early.transcribedAtMs-early.startedAtMs, early.err))
 			transcript = Transcript{}
 		}
 	} else {
 		log.Printf("[stream] %s segment %d: %s", utterance.UtteranceID, index, droppedReason)
 	}
-	sizeBytes := int64(len(wav))
-	durationMs, err := wavDurationMs(wav)
+	transcribedBy := stream.options.TranscriberName
+	if transcript.TranscribedBy != "" {
+		transcribedBy = transcript.TranscribedBy
+	}
+	sizeBytes := int64(len(ended.wav))
+	durationMs, err := wavDurationMs(ended.wav)
 	if err != nil {
 		stream.run.recordError(fmt.Sprintf("segment %d: %v", index, err))
 	}
-	speechEndedAtMs := utterance.SpeechStartedAtMs + endOffsetMs
+	speechEndedAtMs := utterance.SpeechStartedAtMs + ended.endOffsetMs
 	segment := Segment{UtteranceID: utterance.UtteranceID, Index: index, Text: spokenText(transcript.Text),
 		SpeechEndedAtClientMs: speechEndedAtMs - utterance.ClientClockSkewMs, SpeechEndedAtMs: speechEndedAtMs,
-		ClientClockSkewMs: utterance.ClientClockSkewMs, ReceivedAtMs: endpointedAtMs, Source: SegmentSourceStream,
+		ClientClockSkewMs: utterance.ClientClockSkewMs, ReceivedAtMs: ended.endpointedAtMs, Source: SegmentSourceStream,
 		AudioSizeBytes: &sizeBytes, AudioDurationMs: &durationMs, TranscriptionStartedAtMs: startedAtMs, TranscribedAtMs: transcribedAtMs,
-		TranscriptRaw: transcript.Text, DetectedSpeechStartOffsetMs: &startOffsetMs, DetectedSpeechEndOffsetMs: &endOffsetMs,
-		EndpointedAtMs: &endpointedAtMs, Transcriber: stream.options.TranscriberName,
-		MeanSpeechProbability: &strength.MeanSpeechProbability, VoicedMs: &strength.VoicedMs, DroppedReason: droppedReason}
+		TranscriptRaw: transcript.Text, DetectedSpeechStartOffsetMs: &ended.startOffsetMs, DetectedSpeechEndOffsetMs: &ended.endOffsetMs,
+		EndpointedAtMs: &ended.endpointedAtMs, Transcriber: transcribedBy,
+		MeanSpeechProbability: &ended.strength.MeanSpeechProbability, VoicedMs: &ended.strength.VoicedMs, DroppedReason: droppedReason,
+		TurnEnd: ended.turnEnd, TurnCompleteProbability: ended.turnCompleteProbability}
 	if _, err := d.store.InsertSegment(segment); err != nil {
 		stream.run.recordError(fmt.Sprintf("segment %d: store: %v", index, err))
 		return
 	}
-	transcriptEvent := map[string]any{"index": index, "text": segment.Text}
+	transcriptEvent := map[string]any{"index": index, "text": segment.Text, "turn_end": segment.TurnEnd, "turn_complete_probability": segment.TurnCompleteProbability}
 	if droppedReason != "" {
 		transcriptEvent["dropped_reason"] = droppedReason
 	}
@@ -501,7 +589,7 @@ func (d *Dispatcher) StopStream(utterance Utterance, stoppedAtClientMs, stoppedA
 		stream.idleTimer.Stop()
 	}
 	if stream.endpointer != nil {
-		stream.act(stream.endpointer.finish(len(stream.pcm) / 2))
+		stream.act(stream.endpointer.finish(len(stream.pcm)/2), TurnEndStop)
 	}
 	pcm := stream.pcm
 	stream.mutex.Unlock()

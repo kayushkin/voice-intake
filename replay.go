@@ -150,6 +150,12 @@ func (s *Server) createReplayConfiguration(w http.ResponseWriter, r *http.Reques
 	if configuration.MinimumSegmentMeanSpeechProbability < 0 || configuration.MinimumSegmentMeanSpeechProbability > 1 {
 		problems = append(problems, "minimum_segment_mean_speech_probability is from 0 (keep every segment) to 1")
 	}
+	if configuration.TurnCompleteThreshold < 0 || configuration.TurnCompleteThreshold > 1 {
+		problems = append(problems, "turn_complete_threshold is from 0 (do not ask the turn detector) to 1")
+	}
+	if configuration.TurnCompleteThreshold > 0 && (configuration.TurnCheckSilenceMs <= 0 || configuration.MaximumTurnSilenceMs <= 0 || configuration.EndpointSilenceMs == 0) {
+		problems = append(problems, "turn_complete_threshold needs turn_check_silence_ms, maximum_turn_silence_ms and endpoint_silence_ms above zero")
+	}
 	if configuration.WarmSession && configuration.Dispatch != DispatchSession {
 		problems = append(problems, "warm_session is for dispatch session")
 	}
@@ -350,7 +356,8 @@ func (d *Dispatcher) replay(principalID string, replay Replay, configuration Rep
 		}
 	}
 	overrides := &dispatchOverrides{replayID: replay.ReplayID, mode: configuration.Dispatch, instanceID: configuration.InstanceID,
-		model: configuration.Model, effort: configuration.Effort, workingDirectory: configuration.WorkingDirectory, maxBudgetUSD: configuration.MaxBudgetUSD}
+		model: configuration.Model, effort: configuration.Effort, workingDirectory: configuration.WorkingDirectory, maxBudgetUSD: configuration.MaxBudgetUSD,
+		serviceTier: configuration.ServiceTier}
 	if configuration.WarmSession {
 		sessionID, err := d.startWarmSession(ctx, principalID, configuration)
 		if err != nil {
@@ -393,7 +400,10 @@ func (d *Dispatcher) replay(principalID string, replay Replay, configuration Rep
 		options := StreamOptions{Silence: time.Duration(configuration.EndpointSilenceMs) * time.Millisecond, NoSpeechTimeout: streamSettings.NoSpeechTimeout,
 			MaximumRecording: streamSettings.MaximumRecording, ContinuationWindow: streamSettings.ContinuationWindow,
 			TranscriberName: configuration.Transcriber, Replay: true, HighPassCutoffHertz: configuration.HighPassCutoffHertz,
-			MinimumSegmentMeanSpeechProbability: configuration.MinimumSegmentMeanSpeechProbability}
+			MinimumSegmentMeanSpeechProbability: configuration.MinimumSegmentMeanSpeechProbability,
+			TurnCompleteThreshold:               configuration.TurnCompleteThreshold,
+			TurnCheckSilence:                    time.Duration(configuration.TurnCheckSilenceMs) * time.Millisecond,
+			MaximumTurnSilence:                  time.Duration(configuration.MaximumTurnSilenceMs) * time.Millisecond}
 		if err := d.StartStream(utterance, options); err != nil {
 			return err
 		}
@@ -471,7 +481,8 @@ var warmSessionSettleTime = 15 * time.Second
 // start, as a pooled session would have had.
 func (d *Dispatcher) startWarmSession(ctx context.Context, principalID string, configuration ReplayConfiguration) (string, error) {
 	sessionID, err := d.bridge.CreateSession(ctx, SessionCreation{PrincipalID: principalID, InstanceID: configuration.InstanceID, Effort: configuration.Effort,
-		Model: configuration.Model, WorkingDirectory: configuration.WorkingDirectory, DisplayName: "Voice replay: ready", MaxBudgetUSD: configuration.MaxBudgetUSD})
+		Model: configuration.Model, WorkingDirectory: configuration.WorkingDirectory, DisplayName: "Voice replay: ready", MaxBudgetUSD: configuration.MaxBudgetUSD,
+		ServiceTier: configuration.ServiceTier})
 	if err != nil {
 		return "", err
 	}
@@ -612,7 +623,8 @@ type ReplayLatencyGroup struct {
 // "speech end" is the recording's true speech end for a recording, and the
 // moment the text was sent for a text.
 var replayMeasureNames = []string{"endpoint_delay", "detected_speech_end_error", "transcription", "speech_end_to_transcribed",
-	"dispatched_to_first_block", "dispatched_to_result", "speech_end_to_first_block", "speech_end_to_result"}
+	"dispatched_to_first_block", "dispatched_to_first_text", "dispatched_to_result",
+	"speech_end_to_first_block", "speech_end_to_first_text", "speech_end_to_result"}
 
 // ReplayLatencyGroups measures every finished replay and groups by
 // configuration.
@@ -757,6 +769,10 @@ func (s *Store) replayMeasures(replay Replay, recordings map[string]ReplayRecord
 		if answering.FirstBlockAtMs != nil {
 			measures["dispatched_to_first_block"] = *answering.FirstBlockAtMs - *answering.DispatchedAtMs
 			measures["speech_end_to_first_block"] = *answering.FirstBlockAtMs - speechEnd
+		}
+		if answering.FirstTextAtMs != nil {
+			measures["dispatched_to_first_text"] = *answering.FirstTextAtMs - *answering.DispatchedAtMs
+			measures["speech_end_to_first_text"] = *answering.FirstTextAtMs - speechEnd
 		}
 		if answering.ResultAtMs != nil {
 			measures["dispatched_to_result"] = *answering.ResultAtMs - *answering.DispatchedAtMs

@@ -1,0 +1,4 @@
+github.com/yalue/onnxruntime_go v1.38.1 h1:JkkL5F4d1TJQ2ew8LRptQYffBnQJWfMr2fkcTswBz7w=
+github.com/yalue/onnxruntime_go v1.38.1/go.mod h1:b4X26A8pekNb1ACJ58wAXgNKeUCGEAQ9dmACut9Sm/4=
+gonum.org/v1/gonum v0.18.0 h1:orTSdp4P6z1ytfyfx7SDyaIyDYudkH/xe2RwhbFa1I4=
+gonum.org/v1/gonum v0.18.0/go.mod h1:WnP++6C07QZ1rOJvMA15uOyV08LHMq8u+PsVCYtaX2I=

@@ -36,6 +36,8 @@ const (
 	SettingTranscribers            = "transcribers"
 	SettingSpeechDetectionURL      = "speech_detection_url"
 	SettingAppReleasePublishToken  = "app_release_publish_token"
+	SettingTurnDetectionURL        = "turn_detection_url"
+	SettingPoolCheckInterval       = "pool_check_interval_seconds"
 )
 
 // Keys of the settings the phone and the operator read and change through
@@ -58,6 +60,16 @@ const (
 	SettingRaisedModel                         = "raised_model"
 	SettingHighPassCutoffHertz                 = "high_pass_cutoff_hz"
 	SettingMinimumSegmentMeanSpeechProbability = "minimum_segment_mean_speech_probability"
+	SettingTurnCompleteThreshold               = "turn_complete_threshold"
+	SettingTurnCheckSilenceMilliseconds        = "turn_check_silence_ms"
+	SettingMaximumTurnSilenceMilliseconds      = "maximum_turn_silence_ms"
+	SettingPartialTranscriptIntervalMs         = "partial_transcript_interval_ms"
+	SettingBackupTranscriber                   = "backup_transcriber"
+	SettingBackupTranscriberDelayMilliseconds  = "backup_transcriber_delay_ms"
+	SettingDefaultServiceTier                  = "default_service_tier"
+	SettingUltraInstanceID                     = "ultra_instance_id"
+	SettingUltraModel                          = "ultra_model"
+	SettingUltraEffort                         = "ultra_effort"
 )
 
 // DefaultListenAddress is where the service listens with nothing set.
@@ -99,6 +111,10 @@ func SettingDefinitions() []servicesettings.Definition {
 			Description: "Transcription services by name, as name:url pairs separated by commas, each url the inference route of a whisper.cpp whisper-server or of speech-server (which also returns word times), for example parakeet:http://127.0.0.1:<port>/inference. The transcriber setting picks the one live speech uses; a replay configuration names its own."},
 		{Key: SettingSpeechDetectionURL, EnvironmentVariable: "VOICE_INTAKE_SPEECH_DETECTION_URL", Kind: wiring, ValueType: text,
 			Description: "Where speech-server answers, for example http://127.0.0.1:<port>: streamed audio is scored there by its Silero voice activity detector. Empty: streaming utterances are refused with 503."},
+		{Key: SettingTurnDetectionURL, EnvironmentVariable: "VOICE_INTAKE_TURN_DETECTION_URL", Kind: wiring, ValueType: text,
+			Description: "Where a speech-server with a turn model answers POST /turn, for example http://127.0.0.1:<port>: whether a speaker who went quiet has finished. Empty: segments end by silence alone."},
+		{Key: SettingPoolCheckInterval, EnvironmentVariable: "VOICE_INTAKE_POOL_CHECK_INTERVAL_SECONDS", Kind: behavior, ValueType: integer, Default: "60",
+			Description: "How often the waiting sessions are checked and the ones the bridge has stopped are replaced, so that one is ready before a recording starts. Zero: they are checked only when a recording starts."},
 		{Key: SettingAppReleasePublishToken, EnvironmentVariable: "VOICE_INTAKE_APP_RELEASE_PUBLISH_TOKEN", Kind: secret, ValueType: text,
 			Description: "The token POST /admin/app/releases demands in X-Voice-Intake-Publish-Token, to publish a build of the phone app. Empty: publishing answers 503."},
 		{Key: SettingRaisedEffort, EnvironmentVariable: "VOICE_INTAKE_RAISED_EFFORT", Kind: behavior, ValueType: text, Default: "high",
@@ -138,6 +154,26 @@ func SettingDefinitions() []servicesettings.Definition {
 			Description: "Streamed audio and posted segment audio pass a second-order high-pass filter with this cutoff, in hertz, before the speech detector and the transcriber hear it, to cut the rumble of wind and handling. The recording shared into sessions is left as it was. Zero: no filter."},
 		{Key: SettingMinimumSegmentMeanSpeechProbability, EnvironmentVariable: "VOICE_INTAKE_MINIMUM_SEGMENT_MEAN_SPEECH_PROBABILITY", Kind: behavior, ValueType: msg.ServiceSettingValueTypeDecimal, Default: "0.8", Editable: true,
 			Description: "A streamed segment whose mean Silero speech probability, over the windows the detector counted as its speech, is below this is kept with no words and its reason, and is neither transcribed nor sent: noise the detector half-heard as speech. Zero: every segment is transcribed."},
+		{Key: SettingTurnCompleteThreshold, EnvironmentVariable: "VOICE_INTAKE_TURN_COMPLETE_THRESHOLD", Kind: behavior, ValueType: msg.ServiceSettingValueTypeDecimal, Default: "0.5", Editable: true,
+			Description: "The turn detector's probability from which a speaker who went quiet has finished, and their segment ends at once. Zero: the detector is not asked, and segments end by silence alone."},
+		{Key: SettingTurnCheckSilenceMilliseconds, EnvironmentVariable: "VOICE_INTAKE_TURN_CHECK_SILENCE_MS", Kind: behavior, ValueType: integer, Default: "200", Editable: true,
+			Description: "The silence after which the turn detector is asked, and again after each further such silence. The speech so far is transcribed at the same moment, so its words are ready if the segment ends there."},
+		{Key: SettingMaximumTurnSilenceMilliseconds, EnvironmentVariable: "VOICE_INTAKE_MAXIMUM_TURN_SILENCE_MS", Kind: behavior, ValueType: integer, Default: "1200", Editable: true,
+			Description: "The silence that ends a segment even though the turn detector says the speaker has not finished. Until the detector has answered, and when it fails, endpoint_silence_ms ends it instead."},
+		{Key: SettingPartialTranscriptIntervalMs, EnvironmentVariable: "VOICE_INTAKE_PARTIAL_TRANSCRIPT_INTERVAL_MS", Kind: behavior, ValueType: integer, Default: "0", Editable: true,
+			Description: "How often, in audio time, the words so far are transcribed and sent as partial_transcript while a person speaks. Zero: never. Set it, to 700 say, only where the transcriber runs on a graphics card: on a processor it would keep the words that count waiting."},
+		{Key: SettingBackupTranscriber, EnvironmentVariable: "VOICE_INTAKE_BACKUP_TRANSCRIBER", Kind: behavior, ValueType: text, Editable: true,
+			Description: "The name, in transcribers, of a second service that gets the same live speech when the first has failed, or has not answered within backup_transcriber_delay_ms. The first answer is used, and the segment names who gave it. Empty: none."},
+		{Key: SettingBackupTranscriberDelayMilliseconds, EnvironmentVariable: "VOICE_INTAKE_BACKUP_TRANSCRIBER_DELAY_MS", Kind: behavior, ValueType: integer, Default: "500", Editable: true,
+			Description: "How long the transcriber has to answer before backup_transcriber is asked too."},
+		{Key: SettingDefaultServiceTier, EnvironmentVariable: "VOICE_INTAKE_DEFAULT_SERVICE_TIER", Kind: behavior, ValueType: text, Editable: true,
+			Description: "The provider's speed tier for a voice session, passed to the harness as service_tier; for Codex, priority is its Fast tier, which costs more of the plan. Empty: the provider's own default."},
+		{Key: SettingUltraInstanceID, EnvironmentVariable: "VOICE_INTAKE_ULTRA_INSTANCE_ID", Kind: behavior, ValueType: text, Editable: true,
+			Description: "The llm-bridge-server instance an ultra question starts its session on: one sent with depth ultra, or whose words ask for ultra. Empty: instance_id."},
+		{Key: SettingUltraModel, EnvironmentVariable: "VOICE_INTAKE_ULTRA_MODEL", Kind: behavior, ValueType: text, Editable: true,
+			Description: "The model, by model-store id, of an ultra question. Empty: default_model."},
+		{Key: SettingUltraEffort, EnvironmentVariable: "VOICE_INTAKE_ULTRA_EFFORT", Kind: behavior, ValueType: text, Default: "ultra", Editable: true,
+			Description: "The effort of an ultra question. Codex's ultra is its highest reasoning with work handed to subagents."},
 	}
 }
 
@@ -198,6 +234,9 @@ var voiceSettingKeys = []string{
 	SettingTranscriber, SettingNoSpeechTimeoutMilliseconds, SettingMaximumRecordingMilliseconds,
 	SettingRaisedInstanceID, SettingRaisedModel,
 	SettingHighPassCutoffHertz, SettingMinimumSegmentMeanSpeechProbability,
+	SettingTurnCompleteThreshold, SettingTurnCheckSilenceMilliseconds, SettingMaximumTurnSilenceMilliseconds,
+	SettingPartialTranscriptIntervalMs, SettingBackupTranscriber, SettingBackupTranscriberDelayMilliseconds,
+	SettingDefaultServiceTier, SettingUltraInstanceID, SettingUltraModel, SettingUltraEffort,
 }
 
 func voiceSettingValueType(key string) msg.ServiceSettingValueType {
@@ -304,6 +343,12 @@ type DispatchSettings struct {
 	WorkingDirectory     string
 	RaisedInstanceID     string
 	RaisedModel          string
+	// DefaultServiceTier is the provider's speed tier of a session at the
+	// defaults; empty leaves the provider's own.
+	DefaultServiceTier string
+	UltraInstanceID    string
+	UltraModel         string
+	UltraEffort        string
 }
 
 // StreamSettings is what a streamed recording's detector reads, taken when
@@ -324,6 +369,18 @@ type StreamSettings struct {
 	// MinimumSegmentMeanSpeechProbability drops a segment the detector
 	// barely heard as speech; zero drops none.
 	MinimumSegmentMeanSpeechProbability float64
+	// TurnCompleteThreshold, TurnCheckSilence and MaximumTurnSilence are
+	// when the turn detector is asked and what its word is worth.
+	TurnCompleteThreshold float64
+	TurnCheckSilence      time.Duration
+	MaximumTurnSilence    time.Duration
+	// PartialTranscriptInterval is how often the words so far are shown;
+	// zero is never.
+	PartialTranscriptInterval time.Duration
+	// BackupTranscriber gets the speech too when Transcriber is late or
+	// fails; empty is none.
+	BackupTranscriber      string
+	BackupTranscriberDelay time.Duration
 }
 
 // StreamSettingsFrom reads StreamSettings from the registry.
@@ -339,6 +396,12 @@ func StreamSettingsFrom(registry *servicesettings.Registry) StreamSettings {
 		MaximumQuickSegments:                registry.Integer(SettingMaximumQuickSegments),
 		HighPassCutoffHertz:                 registry.Integer(SettingHighPassCutoffHertz),
 		MinimumSegmentMeanSpeechProbability: registry.Decimal(SettingMinimumSegmentMeanSpeechProbability),
+		TurnCompleteThreshold:               registry.Decimal(SettingTurnCompleteThreshold),
+		TurnCheckSilence:                    milliseconds(SettingTurnCheckSilenceMilliseconds),
+		MaximumTurnSilence:                  milliseconds(SettingMaximumTurnSilenceMilliseconds),
+		PartialTranscriptInterval:           milliseconds(SettingPartialTranscriptIntervalMs),
+		BackupTranscriber:                   registry.String(SettingBackupTranscriber),
+		BackupTranscriberDelay:              milliseconds(SettingBackupTranscriberDelayMilliseconds),
 	}
 }
 
@@ -357,6 +420,10 @@ func DispatchSettingsFrom(registry *servicesettings.Registry) DispatchSettings {
 		WorkingDirectory:        registry.String(SettingSessionWorkingDirectory),
 		RaisedInstanceID:        registry.String(SettingRaisedInstanceID),
 		RaisedModel:             registry.String(SettingRaisedModel),
+		DefaultServiceTier:      registry.String(SettingDefaultServiceTier),
+		UltraInstanceID:         registry.String(SettingUltraInstanceID),
+		UltraModel:              registry.String(SettingUltraModel),
+		UltraEffort:             registry.String(SettingUltraEffort),
 	}
 }
 

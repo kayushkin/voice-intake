@@ -25,6 +25,9 @@ const (
 	settingParakeetModel  = "parakeet_model"
 	settingVADModel       = "voice_activity_model"
 	settingThreads        = "threads"
+	settingUseGPU         = "use_gpu"
+	settingONNXRuntime    = "onnx_runtime_library"
+	settingTurnModel      = "turn_model"
 	maximumAudioBytes     = 64 << 20
 	streamIdleLimit       = 10 * time.Minute
 	pcmBytesPerSample     = 2
@@ -44,15 +47,27 @@ func settingDefinitions() []servicesettings.Definition {
 			Description: "A ggml Silero VAD model file; each audio stream loads its own copy."},
 		{Key: settingThreads, EnvironmentVariable: "SPEECH_SERVER_THREADS", Kind: behavior, ValueType: integer, Default: "4",
 			Description: "CPU threads one transcription uses."},
+		{Key: settingUseGPU, EnvironmentVariable: "SPEECH_SERVER_USE_GPU", Kind: behavior, ValueType: msg.ServiceSettingValueTypeBoolean, Default: "false",
+			Description: "True: Parakeet runs on the graphics card, through the ggml backend the linked libparakeet was built with."},
+		{Key: settingONNXRuntime, EnvironmentVariable: "SPEECH_SERVER_ONNX_RUNTIME_LIBRARY", Kind: path, ValueType: text,
+			Description: "The ONNX Runtime shared library (libonnxruntime.so) the turn detector runs in. Set it together with turn_model."},
+		{Key: settingTurnModel, EnvironmentVariable: "SPEECH_SERVER_TURN_MODEL", Kind: path, ValueType: text,
+			Description: "A Smart Turn v3 ONNX model file, which judges whether a speaker who went quiet has finished. Empty: POST /turn answers 503."},
 	}
 }
 
 type server struct {
 	transcriber *ParakeetTranscriber
-	vadModel    string
-	mutex       sync.Mutex
-	streams     map[string]*VoiceActivityStream
+	// turnDetector is nil when no turn model is set.
+	turnDetector *TurnDetector
+	vadModel     string
+	mutex        sync.Mutex
+	streams      map[string]*VoiceActivityStream
 }
+
+// builtRevision is the commit of a binary built from a sent copy of the source,
+// where Go finds no repository to read it from (deploy-remote.sh sets it).
+var builtRevision string
 
 func main() {
 	registry, err := servicesettings.New("speech-server", []string{"SPEECH_SERVER_"}, settingDefinitions(), servicesettings.ProcessEnvironment())
@@ -63,7 +78,7 @@ func main() {
 		log.Fatalf("speech-server: %v", err)
 	}
 	started := time.Now()
-	transcriber, err := LoadParakeetTranscriber(registry.String(settingParakeetModel), registry.Integer(settingThreads))
+	transcriber, err := LoadParakeetTranscriber(registry.String(settingParakeetModel), registry.Integer(settingThreads), registry.Boolean(settingUseGPU))
 	if err != nil {
 		log.Fatalf("speech-server: %v", err)
 	}
@@ -73,16 +88,26 @@ func main() {
 		log.Fatalf("speech-server: %v", err)
 	}
 	probe.Close()
+	var turnDetector *TurnDetector
+	if turnModel := registry.String(settingTurnModel); turnModel != "" {
+		if turnDetector, err = LoadTurnDetector(registry.String(settingONNXRuntime), turnModel, turnDetectorThreads); err != nil {
+			log.Fatalf("speech-server: %v", err)
+		}
+	}
+	if err := warmUp(transcriber, turnDetector); err != nil {
+		log.Fatalf("speech-server: warm up: %v", err)
+	}
 	log.Printf("speech-server: models loaded in %s", time.Since(started).Round(time.Millisecond))
 
-	s := &server{transcriber: transcriber, vadModel: vadModel, streams: map[string]*VoiceActivityStream{}}
+	s := &server{transcriber: transcriber, turnDetector: turnDetector, vadModel: vadModel, streams: map[string]*VoiceActivityStream{}}
 	go s.closeIdleStreams()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "built_revision": builtRevision})
 	})
 	mux.Handle("GET /settings", servicesettings.Handler(registry, "/settings"))
 	mux.HandleFunc("POST /inference", s.inference)
+	mux.HandleFunc("POST /turn", s.judgeTurn)
 	mux.HandleFunc("POST /vad/streams/{stream_id}", s.scoreStream)
 	mux.HandleFunc("DELETE /vad/streams/{stream_id}", s.closeStream)
 	address := registry.String(settingListenAddress)
@@ -118,6 +143,50 @@ func (s *server) inference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"text": text, "words": words, "transcription_ms": time.Since(started).Milliseconds()})
+}
+
+// turnDetectorThreads is how many CPU threads one turn judgment uses.
+const turnDetectorThreads = 2
+
+// warmUp runs each model once on a second of silence, so the first person to
+// speak does not wait for memory and graphics kernels to be set up.
+func warmUp(transcriber *ParakeetTranscriber, turnDetector *TurnDetector) error {
+	silence := make([]float32, expectedSampleRate)
+	if _, _, err := transcriber.Transcribe(silence); err != nil {
+		return err
+	}
+	if turnDetector == nil {
+		return nil
+	}
+	_, err := turnDetector.CompleteProbability(silence)
+	return err
+}
+
+// judgeTurn takes raw 16 kHz mono 16-bit little-endian PCM, a speaker's turn
+// up to now with the silence after it, and answers how likely it is that
+// they have finished: {"turn_complete_probability", "inference_ms"}. Only
+// the last 8 seconds are read.
+func (s *server) judgeTurn(w http.ResponseWriter, r *http.Request) {
+	if s.turnDetector == nil {
+		writeError(w, http.StatusServiceUnavailable, "no turn model is set (SPEECH_SERVER_TURN_MODEL)")
+		return
+	}
+	pcm, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maximumAudioBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(pcm) == 0 || len(pcm)%pcmBytesPerSample != 0 {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("the body is %d bytes; it must be a whole number of 16-bit samples, and at least one", len(pcm)))
+		return
+	}
+	started := time.Now()
+	probability, err := s.turnDetector.CompleteProbability(pcmToFloat(pcm))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"turn_complete_probability": probability, "inference_ms": time.Since(started).Milliseconds()})
 }
 
 // scoreStream takes raw 16 kHz mono 16-bit little-endian PCM, the next bytes
