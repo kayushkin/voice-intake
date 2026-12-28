@@ -199,8 +199,8 @@ speech" until text arrives and the session is renamed to it. A person's pool
 starts filling at their first utterance, and at start for everyone who has
 made one. A waiting session the bridge reports `aborted`, `error`,
 `disconnected` or `completed` is given up. One the bridge's idle reaper
-stopped reads `completed`, and the bridge cannot resume it, since it never
-had a turn and its harness saved no conversation. The reaper stops a
+stopped reads `completed`; resuming it would take longer than a session
+that is already waiting. The reaper stops a
 session nobody has spoken to for 15 minutes, so after any quiet spell the
 waiting session is dead: **when a recording starts** the pool asks the
 bridge for each waiting session's state, gives up the dead ones and starts
