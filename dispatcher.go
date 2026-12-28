@@ -1159,7 +1159,10 @@ func (run *utteranceRun) dispatch(ctx context.Context, segmentIndexes []int, tex
 		defer d.pool.Fill(run.principalID)
 	}
 
-	session := &runSession{sessionID: sessionID, segmentIndexes: segmentIndexes, text: text, role: RoleSpeculative, ownedByVoiceIntake: true}
+	session := &runSession{sessionID: sessionID, segmentIndexes: segmentIndexes, text: text, role: RoleSpeculative, ownedByVoiceIntake: true,
+		// A prepared session has had a turn, which the bridge sends again to
+		// a new reader: nothing is the reply until this message shows.
+		awaitingOwnMessage: pooled, awaitedText: strings.TrimSpace(text)}
 	record := UtteranceSession{SessionID: sessionID, UtteranceID: run.utteranceID, SegmentIndexes: segmentIndexes, Text: text, Role: RoleSpeculative,
 		Pooled: pooled, PooledSessionState: pooledState, Effort: effort, Model: choice.model, InstanceID: choice.instanceID,
 		WorkingDirectory: choice.workingDirectory, ServiceTier: choice.serviceTier, DispatchStartedAtMs: started.UnixMilli()}
@@ -1340,6 +1343,7 @@ func (run *utteranceRun) sessionChoice(text string, settings DispatchSettings) s
 		if settings.UltraModel != "" {
 			choice.model = settings.UltraModel
 		}
+		choice.serviceTier = settings.UltraServiceTier
 		return choice
 	}
 	if run.mode == "long" || choice.effort != settings.DefaultEffort {

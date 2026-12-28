@@ -31,6 +31,9 @@ type SessionPool struct {
 	waiting  map[string][]PooledSession
 	creating map[string]int
 	known    map[string]bool
+	// creationEnded is closed, and replaced, each time a session being
+	// started is ready or has failed, so Take can wait for one.
+	creationEnded chan struct{}
 	// principals is asked at start about every person with utterances, so
 	// an id principal-store does not have gets no pool.
 	principals PrincipalVerifier
@@ -41,13 +44,13 @@ type SessionPool struct {
 // NewSessionPool builds an empty pool.
 func NewSessionPool(store *Store, bridge SessionBridge, settings func() DispatchSettings, principals PrincipalVerifier, now func() time.Time) *SessionPool {
 	return &SessionPool{store: store, bridge: bridge, settings: settings, principals: principals, now: now,
-		waiting: map[string][]PooledSession{}, creating: map[string]int{}, known: map[string]bool{}}
+		waiting: map[string][]PooledSession{}, creating: map[string]int{}, known: map[string]bool{}, creationEnded: make(chan struct{})}
 }
 
 func (pool *SessionPool) matches(session PooledSession, settings DispatchSettings) bool {
 	return session.InstanceID == settings.InstanceID && session.Effort == settings.DefaultEffort &&
 		session.Model == settings.DefaultModel && session.WorkingDirectory == settings.WorkingDirectory &&
-		session.ServiceTier == settings.DefaultServiceTier
+		session.ServiceTier == settings.DefaultServiceTier && (session.PreparedAtMs != 0) == settings.PrepareWaitingSessions
 }
 
 // Restore loads the sessions a previous run left waiting, then brings every
@@ -83,8 +86,12 @@ func (pool *SessionPool) Restore(ctx context.Context) error {
 }
 
 // Take hands out a waiting session that matches the settings in force, and
-// the state the bridge reported for it. ok is false when none is ready.
+// the state the bridge reported for it. When none is ready but one is being
+// started, it waits for that one: it is further along than a session started
+// now would be. ok is false when there is neither.
 func (pool *SessionPool) Take(ctx context.Context, principalID, utteranceID string, settings DispatchSettings) (sessionID, state string, ok bool) {
+	giveUp := time.NewTimer(sessionPreparationLimit)
+	defer giveUp.Stop()
 	for {
 		pool.mutex.Lock()
 		pool.known[principalID] = true
@@ -98,8 +105,18 @@ func (pool *SessionPool) Take(ctx context.Context, principalID, utteranceID stri
 				break
 			}
 		}
+		beingStarted, creationEnded := pool.creating[principalID] > 0, pool.creationEnded
 		pool.mutex.Unlock()
 		if candidate == nil {
+			if !beingStarted {
+				return "", "", false
+			}
+			select {
+			case <-creationEnded:
+				continue
+			case <-giveUp.C:
+			case <-ctx.Done():
+			}
 			return "", "", false
 		}
 		state, err := pool.bridge.SessionState(ctx, candidate.SessionID)
@@ -217,6 +234,8 @@ func (pool *SessionPool) Fill(principalID string) {
 			defer func() {
 				pool.mutex.Lock()
 				pool.creating[principalID]--
+				close(pool.creationEnded)
+				pool.creationEnded = make(chan struct{})
 				pool.mutex.Unlock()
 			}()
 			if err := pool.createOne(principalID, settings); err != nil {
@@ -241,6 +260,18 @@ func (pool *SessionPool) createOne(principalID string, settings DispatchSettings
 	if err := pool.store.InsertPooledSession(session); err != nil {
 		pool.release(ctx, session, "it could not be recorded: "+err.Error())
 		return fmt.Errorf("record pooled session %s: %w", sessionID, err)
+	}
+	if settings.PrepareWaitingSessions {
+		reply, err := prepareSession(ctx, pool.bridge, sessionID)
+		if err != nil {
+			pool.release(context.Background(), session, "it could not be prepared: "+err.Error())
+			return fmt.Errorf("prepare pooled session %s: %w", sessionID, err)
+		}
+		session.PreparedAtMs = pool.now().UnixMilli()
+		if err := pool.store.SetPooledSessionPrepared(sessionID, session.PreparedAtMs); err != nil {
+			log.Printf("[pool] ERROR could not record that pooled session %s is prepared: %v", sessionID, err)
+		}
+		log.Printf("[pool] prepared pooled session %s in %d ms; it said %q", sessionID, session.PreparedAtMs-session.CreatedAtMs, reply)
 	}
 	pool.mutex.Lock()
 	pool.waiting[principalID] = append(pool.waiting[principalID], session)

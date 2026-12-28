@@ -33,6 +33,10 @@ type fakeBridge struct {
 	shared     map[string][]string
 	streams    map[string]chan BridgeEvent
 	resultWait time.Duration
+	// prepared are the sessions sent the preparation message, in order;
+	// preparationFails ends each of them instead of answering.
+	prepared         []string
+	preparationFails bool
 	// turns counts the messages sent to each session; interruptedTurns is
 	// the last turn of each that was interrupted, whose result never comes.
 	turns            map[string]int
@@ -108,7 +112,17 @@ func fakeDelta(sessionID, messageID, deltaType, text string) BridgeEvent {
 // result, unless the turn was interrupted first.
 func (b *fakeBridge) SendMessage(ctx context.Context, sessionID, text string) error {
 	b.mutex.Lock()
-	b.sent[sessionID] = append(b.sent[sessionID], text)
+	if text == preparationMessage {
+		// Kept apart from the person's words, which the tests compare.
+		b.prepared = append(b.prepared, sessionID)
+		if b.preparationFails {
+			b.mutex.Unlock()
+			b.stream(sessionID) <- BridgeEvent{Type: "session_status", Data: json.RawMessage(`{"type":"session_status","status":{"state":"error"}}`)}
+			return nil
+		}
+	} else {
+		b.sent[sessionID] = append(b.sent[sessionID], text)
+	}
 	wait := b.resultWait
 	b.turns[sessionID]++
 	turn := b.turns[sessionID]

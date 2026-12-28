@@ -259,7 +259,12 @@ func (b *HTTPSessionBridge) CreateSession(ctx context.Context, creation SessionC
 	if err != nil {
 		return "", err
 	}
-	harnessConfig := map[string]string{}
+	harnessConfig := map[string]any{}
+	if harness == string(msg.HarnessClaudeCode) {
+		// Without it Claude Code hands over each finished paragraph; Codex
+		// always sends words as they are written.
+		harnessConfig["include_partial_messages"] = true
+	}
 	if creation.Effort != "" {
 		harnessConfig["effort"] = creation.Effort
 	}

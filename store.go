@@ -103,6 +103,8 @@ var columnsAddedAfterTheFirstSchema = []struct{ table, column, definition string
 	{"utterance_sessions", "service_tier", "TEXT NOT NULL DEFAULT ''"},
 	{"session_follow_ups", "first_text_at_ms", "INTEGER"},
 	{"pooled_sessions", "service_tier", "TEXT NOT NULL DEFAULT ''"},
+	{"pooled_sessions", "prepared_at_ms", "INTEGER NOT NULL DEFAULT 0"},
+	{"replay_configurations", "prepared_session", "INTEGER NOT NULL DEFAULT 0"},
 	{"replay_configurations", "turn_complete_threshold", "REAL NOT NULL DEFAULT 0"},
 	{"replay_configurations", "turn_check_silence_ms", "INTEGER NOT NULL DEFAULT 0"},
 	{"replay_configurations", "maximum_turn_silence_ms", "INTEGER NOT NULL DEFAULT 0"},
@@ -826,6 +828,8 @@ type PooledSession struct {
 	WorkingDirectory string
 	ServiceTier      string
 	CreatedAtMs      int64
+	// PreparedAtMs is when its preparation turn ended, 0 for none.
+	PreparedAtMs int64
 }
 
 // InsertPooledSession records a session started for the pool.
@@ -837,7 +841,7 @@ func (s *Store) InsertPooledSession(session PooledSession) error {
 // WaitingPooledSessions returns every pooled session neither taken nor
 // released, oldest first.
 func (s *Store) WaitingPooledSessions() ([]PooledSession, error) {
-	rows, err := s.db.Query(`SELECT session_id, principal_id, instance_id, effort, model, working_directory, service_tier, created_at_ms
+	rows, err := s.db.Query(`SELECT session_id, principal_id, instance_id, effort, model, working_directory, service_tier, created_at_ms, prepared_at_ms
 		FROM pooled_sessions WHERE taken_at_ms IS NULL AND released_at_ms IS NULL ORDER BY created_at_ms`)
 	if err != nil {
 		return nil, err
@@ -847,12 +851,18 @@ func (s *Store) WaitingPooledSessions() ([]PooledSession, error) {
 	for rows.Next() {
 		var session PooledSession
 		if err := rows.Scan(&session.SessionID, &session.PrincipalID, &session.InstanceID, &session.Effort, &session.Model,
-			&session.WorkingDirectory, &session.ServiceTier, &session.CreatedAtMs); err != nil {
+			&session.WorkingDirectory, &session.ServiceTier, &session.CreatedAtMs, &session.PreparedAtMs); err != nil {
 			return nil, err
 		}
 		sessions = append(sessions, session)
 	}
 	return sessions, rows.Err()
+}
+
+// SetPooledSessionPrepared records that a pooled session's preparation turn
+// ended.
+func (s *Store) SetPooledSessionPrepared(sessionID string, atMs int64) error {
+	return s.exec(`UPDATE pooled_sessions SET prepared_at_ms = ? WHERE session_id = ?`, atMs, sessionID)
 }
 
 // TakePooledSession marks a pooled session taken by an utterance.

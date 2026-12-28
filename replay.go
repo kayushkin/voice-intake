@@ -159,6 +159,9 @@ func (s *Server) createReplayConfiguration(w http.ResponseWriter, r *http.Reques
 	if configuration.WarmSession && configuration.Dispatch != DispatchSession {
 		problems = append(problems, "warm_session is for dispatch session")
 	}
+	if configuration.PreparedSession && !configuration.WarmSession {
+		problems = append(problems, "prepared_session needs warm_session")
+	}
 	if len(problems) > 0 {
 		writeError(w, http.StatusBadRequest, strings.Join(problems, "; "))
 		return
@@ -485,6 +488,13 @@ func (d *Dispatcher) startWarmSession(ctx context.Context, principalID string, c
 		ServiceTier: configuration.ServiceTier})
 	if err != nil {
 		return "", err
+	}
+	if configuration.PreparedSession {
+		if _, err := prepareSession(ctx, d.bridge, sessionID); err != nil {
+			d.stopAndArchive(sessionID, "it could not be prepared")
+			return "", fmt.Errorf("prepare session %s: %w", sessionID, err)
+		}
+		return sessionID, nil
 	}
 	deadline := time.Now().Add(warmSessionSettleTime)
 	for time.Now().Before(deadline) {

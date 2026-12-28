@@ -70,6 +70,8 @@ const (
 	SettingUltraInstanceID                     = "ultra_instance_id"
 	SettingUltraModel                          = "ultra_model"
 	SettingUltraEffort                         = "ultra_effort"
+	SettingUltraServiceTier                    = "ultra_service_tier"
+	SettingPrepareWaitingSessions              = "prepare_waiting_sessions"
 )
 
 // DefaultListenAddress is where the service listens with nothing set.
@@ -174,6 +176,10 @@ func SettingDefinitions() []servicesettings.Definition {
 			Description: "The model, by model-store id, of an ultra question. Empty: default_model."},
 		{Key: SettingUltraEffort, EnvironmentVariable: "VOICE_INTAKE_ULTRA_EFFORT", Kind: behavior, ValueType: text, Default: "ultra", Editable: true,
 			Description: "The effort of an ultra question. Codex's ultra is its highest reasoning with work handed to subagents."},
+		{Key: SettingUltraServiceTier, EnvironmentVariable: "VOICE_INTAKE_ULTRA_SERVICE_TIER", Kind: behavior, ValueType: text, Editable: true,
+			Description: "default_service_tier for an ultra question's session. Empty: the provider's own default."},
+		{Key: SettingPrepareWaitingSessions, EnvironmentVariable: "VOICE_INTAKE_PREPARE_WAITING_SESSIONS", Kind: behavior, ValueType: msg.ServiceSettingValueTypeBoolean, Default: "true", Editable: true,
+			Description: "Send each waiting session one short message before anyone speaks, so that its model has read the instructions by then. It saves 2 to 4 seconds of silence on the first answer, and shows in the chat as the conversation's first exchange."},
 	}
 }
 
@@ -237,6 +243,7 @@ var voiceSettingKeys = []string{
 	SettingTurnCompleteThreshold, SettingTurnCheckSilenceMilliseconds, SettingMaximumTurnSilenceMilliseconds,
 	SettingPartialTranscriptIntervalMs, SettingBackupTranscriber, SettingBackupTranscriberDelayMilliseconds,
 	SettingDefaultServiceTier, SettingUltraInstanceID, SettingUltraModel, SettingUltraEffort,
+	SettingUltraServiceTier, SettingPrepareWaitingSessions,
 }
 
 func voiceSettingValueType(key string) msg.ServiceSettingValueType {
@@ -266,6 +273,8 @@ func VoiceSettings(registry *servicesettings.Registry) map[string]any {
 			answer[key] = registry.ModelRole(key)
 		case msg.ServiceSettingValueTypeDecimal:
 			answer[key] = registry.Decimal(key)
+		case msg.ServiceSettingValueTypeBoolean:
+			answer[key] = registry.Boolean(key)
 		default:
 			answer[key] = registry.String(key)
 		}
@@ -303,6 +312,12 @@ func voiceSettingsPatch(body []byte) (map[string]string, error) {
 				return nil, fmt.Errorf("%s must be a number from 0 to 1, got %s", key, raw)
 			}
 			changes[key] = strconv.FormatFloat(number, 'f', -1, 64)
+		case msg.ServiceSettingValueTypeBoolean:
+			var on bool
+			if err := json.Unmarshal(raw, &on); err != nil {
+				return nil, fmt.Errorf("%s must be true or false, got %s", key, raw)
+			}
+			changes[key] = strconv.FormatBool(on)
 		case msg.ServiceSettingValueTypeStringList:
 			var phrases []string
 			if err := json.Unmarshal(raw, &phrases); err != nil {
@@ -349,6 +364,10 @@ type DispatchSettings struct {
 	UltraInstanceID    string
 	UltraModel         string
 	UltraEffort        string
+	UltraServiceTier   string
+	// PrepareWaitingSessions sends each pooled session preparationMessage
+	// before it counts as ready.
+	PrepareWaitingSessions bool
 }
 
 // StreamSettings is what a streamed recording's detector reads, taken when
@@ -424,6 +443,8 @@ func DispatchSettingsFrom(registry *servicesettings.Registry) DispatchSettings {
 		UltraInstanceID:         registry.String(SettingUltraInstanceID),
 		UltraModel:              registry.String(SettingUltraModel),
 		UltraEffort:             registry.String(SettingUltraEffort),
+		UltraServiceTier:        registry.String(SettingUltraServiceTier),
+		PrepareWaitingSessions:  registry.Boolean(SettingPrepareWaitingSessions),
 	}
 }
 
