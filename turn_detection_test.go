@@ -96,8 +96,8 @@ func TestAFinishedTurnEndsTheSegmentBeforeTheSilenceHasPassed(t *testing.T) {
 		t.Fatalf("transcript events = %v", transcripts)
 	}
 	// The words transcribed at the pause are the segment's: no second call.
-	if queue.calls != 1 {
-		t.Fatalf("transcriber calls = %d, want 1", queue.calls)
+	if queue.callCount() != 1 {
+		t.Fatalf("transcriber calls = %d, want 1", queue.callCount())
 	}
 }
 
@@ -316,8 +316,8 @@ func TestTheBackupTranscriberAnswersForALateOrFailingOne(t *testing.T) {
 			t.Fatal(err)
 		}
 		transcript, err := transcriber.Transcribe(context.Background(), nil)
-		if err != nil || transcript.Text != c.text || transcript.TranscribedBy != c.by || c.backup.calls != c.backupCalls {
-			t.Errorf("%s: %+v by %q, backup calls %d, error %v", c.name, transcript, transcript.TranscribedBy, c.backup.calls, err)
+		if err != nil || transcript.Text != c.text || transcript.TranscribedBy != c.by || c.backup.callCount() != c.backupCalls {
+			t.Errorf("%s: %+v by %q, backup calls %d, error %v", c.name, transcript, transcript.TranscribedBy, c.backup.callCount(), err)
 		}
 		if withoutBackup(transcriber) != SpeechTranscriber(c.first) {
 			t.Errorf("%s: withoutBackup is not the first transcriber", c.name)

@@ -83,6 +83,13 @@ type queueTranscriber struct {
 	delay time.Duration
 }
 
+// callCount is how many calls have been answered; a call may still be running.
+func (q *queueTranscriber) callCount() int {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	return q.calls
+}
+
 func (q *queueTranscriber) Transcribe(ctx context.Context, wav []byte) (Transcript, error) {
 	time.Sleep(q.delay)
 	q.mutex.Lock()
@@ -225,8 +232,8 @@ func TestTwoPausesMakeTwoSegmentsAndAShortClickMakesNone(t *testing.T) {
 	h.streamAll(utteranceID, pcmOf(audioPart{true, 64}, audioPart{false, 600}, audioPart{true, 800}, audioPart{false, 500}, audioPart{true, 600}, audioPart{false, 500}))
 	h.stop(utteranceID, StopReasonUser)
 	events := h.followUntilDone(utteranceID)
-	if got := len(eventsNamed(events, eventTranscript)); got != 2 || queue.calls != 2 {
-		t.Fatalf("transcripts = %d, transcriber calls = %d, want 2 and 2", got, queue.calls)
+	if got := len(eventsNamed(events, eventTranscript)); got != 2 || queue.callCount() != 2 {
+		t.Fatalf("transcripts = %d, transcriber calls = %d, want 2 and 2", got, queue.callCount())
 	}
 	roles := decisionsOf(events)
 	_, ids, sent, _ := h.bridge.snapshot()
@@ -244,8 +251,8 @@ func TestLongModeIsOneSegmentCutAtStop(t *testing.T) {
 	h.streamAll(utteranceID, pcmOf(audioPart{true, 800}, audioPart{false, 1500}, audioPart{true, 800}))
 	h.stop(utteranceID, StopReasonUser)
 	events := h.followUntilDone(utteranceID)
-	if got := len(eventsNamed(events, eventTranscript)); got != 1 || queue.calls != 1 {
-		t.Fatalf("transcripts = %d, transcriber calls = %d, want 1", got, queue.calls)
+	if got := len(eventsNamed(events, eventTranscript)); got != 1 || queue.callCount() != 1 {
+		t.Fatalf("transcripts = %d, transcriber calls = %d, want 1", got, queue.callCount())
 	}
 	created, _, _, _ := h.bridge.snapshot()
 	if len(created) != 1 || created[0].Effort != "high" {

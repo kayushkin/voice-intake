@@ -71,8 +71,8 @@ func TestAWeaklyHeardSegmentIsKeptWithNoWordsAndItsReasonAndNotTranscribed(t *te
 	h.streamAll(utteranceID, pcmOf(audioPart{false, 300}, audioPart{true, 600}, audioPart{false, 500}))
 	h.stop(utteranceID, StopReasonUser)
 	events := h.followUntilDone(utteranceID)
-	if queue.calls != 0 {
-		t.Fatalf("transcriber calls = %d, want 0", queue.calls)
+	if queue.callCount() != 0 {
+		t.Fatalf("transcriber calls = %d, want 0", queue.callCount())
 	}
 	transcripts := eventsNamed(events, eventTranscript)
 	if len(transcripts) != 1 || transcripts[0].data["text"] != "" || !strings.HasPrefix(transcripts[0].data["dropped_reason"].(string), "weak speech") {
@@ -96,8 +96,8 @@ func TestASurelyHeardSegmentPassesTheWeakSpeechMinimum(t *testing.T) {
 	h.streamAll(utteranceID, pcmOf(audioPart{false, 300}, audioPart{true, 600}, audioPart{false, 500}))
 	h.stop(utteranceID, StopReasonUser)
 	h.followUntilDone(utteranceID)
-	if _, ids, sent, _ := h.bridge.snapshot(); queue.calls != 1 || len(ids) != 1 || sent[ids[0]][0] != "what's the weather like" {
-		t.Fatalf("transcriber calls %d, sessions %v, sent %v", queue.calls, ids, sent)
+	if _, ids, sent, _ := h.bridge.snapshot(); queue.callCount() != 1 || len(ids) != 1 || sent[ids[0]][0] != "what's the weather like" {
+		t.Fatalf("transcriber calls %d, sessions %v, sent %v", queue.callCount(), ids, sent)
 	}
 }
 
