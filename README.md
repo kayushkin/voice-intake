@@ -86,8 +86,8 @@ goes like this (`turn_detection.go`):
 
 - After `turn_check_silence_ms` (200) of silence two things start at once: the turn detector, a small model that listens to the last 8 seconds for whether the voice sounds finished, and the transcription of the speech so far.
 - A probability of `turn_complete_threshold` or more ends the segment there and then, if the person is still silent, and the words are already on their way: `turn_end` `detector`.
-- Below it the person is thinking. The detector is asked again after each further 200 ms, and only `maximum_turn_silence_ms` (1200) ends the segment: `turn_end` `silence`.
-- Until it has answered once, and whenever it fails, the plain rule holds: `endpoint_silence_ms` of silence ends the segment. A failure is logged once per recording and is no error for the phone.
+- Below 0.1 the person is in the middle of a thought, and only `maximum_turn_silence_ms` (1200) ends the segment: `turn_end` `silence`. The detector is asked again after each further 200 ms.
+- Between the two it is unsure. Then, until it has answered once, and whenever it fails, the plain rule holds: `endpoint_silence_ms` of silence ends the segment. A failure is logged once per recording and is no error for the phone.
 - If the person speaks on, the words transcribed at the pause go out as a `partial_transcript`, and the segment goes on.
 
 While a person speaks, `partial_transcript_interval_ms` of audio at a time,

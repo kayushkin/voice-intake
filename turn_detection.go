@@ -84,6 +84,13 @@ const (
 	partialTranscriptLimit = 30 * time.Second
 )
 
+// clearlyUnfinishedProbability is the score below which the speaker is taken
+// to be in the middle of a thought. On recorded requests (2026-12-28) phrases
+// broken off in the middle scored 0.01 to 0.06, and finished ones the model
+// doubted 0.15 to 0.55, so a score between this and turn_complete_threshold
+// says nothing, and the plain silence rule holds.
+const clearlyUnfinishedProbability = 0.1
+
 // pauseInSpeech is one silence inside an open segment, from the last speech
 // heard. It ends when speech resumes or the segment ends.
 type pauseInSpeech struct {
@@ -116,10 +123,10 @@ type earlyTranscription struct {
 // considerPause acts on the silence after speech, on every chunk of audio.
 // From turn_check_silence_ms on it asks the turn detector whether the
 // speaker has finished and transcribes what they have said, both beside the
-// stream. Yes ends the segment at once; no lets the pause run to
+// stream. Yes ends the segment at once; a clear no lets the pause run to
 // maximum_turn_silence_ms, asking again on the way. Until the detector has
-// answered, and whenever it fails, the plain rule holds: the segment ends
-// after options.Silence. The caller holds stream.mutex.
+// answered, when it is unsure, and whenever it fails, the plain rule holds: the
+// segment ends after options.Silence. The caller holds stream.mutex.
 func (stream *audioStream) considerPause() {
 	if stream.options.Silence <= 0 || stream.endpointer == nil {
 		return
@@ -135,7 +142,7 @@ func (stream *audioStream) considerPause() {
 	}
 	pause := stream.pause
 	limit := stream.options.Silence
-	if pause.judged {
+	if pause.judged && pause.probability < clearlyUnfinishedProbability {
 		limit = stream.options.MaximumTurnSilence
 	}
 	if silence >= limit {

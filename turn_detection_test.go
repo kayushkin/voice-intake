@@ -103,7 +103,7 @@ func TestAFinishedTurnEndsTheSegmentBeforeTheSilenceHasPassed(t *testing.T) {
 
 func TestAnUnfinishedTurnSurvivesAPauseAndEndsAtTheLongestSilence(t *testing.T) {
 	h, _ := newStreamingHarness(t, turnDetectionEnvironment, "can you book", "can you book a table for two")
-	h.dispatcher.SetTurnDetector(&fakeTurnDetector{probability: 0.1})
+	h.dispatcher.SetTurnDetector(&fakeTurnDetector{probability: 0.05})
 	utteranceID := h.createStreamingUtterance("turn-2", "quick", "endpoint")
 	// The 800 ms pause is past the plain silence rule, not past the limit.
 	offset := h.streamPaced(utteranceID, 0, pcmOf(audioPart{true, 800}, audioPart{false, 800}, audioPart{true, 800}))
@@ -112,11 +112,25 @@ func TestAnUnfinishedTurnSurvivesAPauseAndEndsAtTheLongestSilence(t *testing.T) 
 	}
 	h.streamPaced(utteranceID, offset, pcmOf(audioPart{false, 1400}))
 	segment := h.waitForSegments(utteranceID, 1)[0]
-	if segment["turn_end"] != TurnEndSilence || segment["turn_complete_probability"] != 0.1 || segment["text"] != "can you book a table for two" {
+	if segment["turn_end"] != TurnEndSilence || segment["turn_complete_probability"] != 0.05 || segment["text"] != "can you book a table for two" {
 		t.Fatalf("segment = %v", segment)
 	}
 	if start, end := segment["detected_speech_start_offset_ms"].(float64), segment["detected_speech_end_offset_ms"].(float64); start > 40 || end < 2380 || end > 2440 {
 		t.Fatalf("speech ran %v to %v ms, want the whole of it, 0 to about 2400", start, end)
+	}
+	h.stop(utteranceID, StopReasonUser)
+	h.followUntilDone(utteranceID)
+}
+
+func TestAnUnsureTurnDetectorLeavesThePlainSilenceRule(t *testing.T) {
+	h, _ := newStreamingHarness(t, turnDetectionEnvironment, "hey what's up")
+	h.dispatcher.SetTurnDetector(&fakeTurnDetector{probability: 0.2})
+	utteranceID := h.createStreamingUtterance("turn-unsure", "quick", "endpoint")
+	// Past the 600 ms rule, well short of the longest silence, 1200.
+	h.streamPaced(utteranceID, 0, pcmOf(audioPart{true, 1000}, audioPart{false, 800}))
+	segment := h.waitForSegments(utteranceID, 1)[0]
+	if segment["turn_end"] != TurnEndSilence || segment["turn_complete_probability"] != 0.2 {
+		t.Fatalf("segment = %v", segment)
 	}
 	h.stop(utteranceID, StopReasonUser)
 	h.followUntilDone(utteranceID)

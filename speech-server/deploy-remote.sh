@@ -27,7 +27,8 @@ mv "$directory/speech-server.new" "$directory/speech-server"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 systemctl --user restart speech-server.service
 address="$(systemctl --user show -p Environment --value speech-server.service | tr ' ' '\n' | sed -n 's/^SPEECH_SERVER_ADDR=//p')"
-for attempt in $(seq 1 60); do
+# Loading the libraries and the model from a busy disk took 3 minutes once.
+for attempt in $(seq 1 300); do
   curl -sf "http://$address/health" >/dev/null && break
   sleep 1
 done
