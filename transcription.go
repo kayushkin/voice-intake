@@ -117,10 +117,12 @@ func (t *transcriberWithBackup) Transcribe(ctx context.Context, wav []byte) (Tra
 	defer late.Stop()
 	waiting, backupAsked := 1, false
 	askBackup := func(why string) {
-		log.Printf("[transcribe] %s %s, so %s is asked too", t.firstName, why, t.backupName)
 		backupAsked = true
 		waiting++
 		go ask(t.backupName, t.backup)
+		// Logged after: on a busy disk the write itself can take longer
+		// than the backup does.
+		log.Printf("[transcribe] %s %s, so %s is asked too", t.firstName, why, t.backupName)
 	}
 	var failures []error
 	for waiting > 0 {

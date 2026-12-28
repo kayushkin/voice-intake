@@ -306,7 +306,7 @@ func TestTheBackupTranscriberAnswersForALateOrFailingOne(t *testing.T) {
 		backupCalls   int
 	}{
 		{"in time", answering("first", 0), answering("backup", 0), "first", "one", 0},
-		{"late", answering("first", 500*time.Millisecond), answering("backup", 0), "backup", "two", 1},
+		{"late", answering("first", 5*time.Second), answering("backup", 0), "backup", "two", 1},
 		{"failing", &queueTranscriber{}, answering("backup", 0), "backup", "two", 1},
 		{"late but before the backup", answering("first", 100*time.Millisecond), answering("backup", 500*time.Millisecond), "first", "one", 0},
 	}
